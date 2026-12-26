@@ -10,7 +10,7 @@ header('Cache-Control: no-store');
 
 const D = '/opt/hnode-relais';           // données, hors du dossier web
 const FENETRE = 300;                      // une demande signée vaut 5 minutes
-const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b'];
+const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b','journal_service'];
 const SITES_DEFAUT = ['https://h-driver.fr','https://app.h-driver.fr','https://nodeway.h-driver.fr','https://nodusway.fr','https://hwatch.fr','https://roulezpourmoi.fr','https://chauffeurvtcbordeaux.fr','https://cloud.haykelbrini.eu','https://licences.haykelbrini.eu','https://batinode.nodusway.fr'];
 const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien'];
 
@@ -42,6 +42,14 @@ function gardien_obligatoire(array $j): array {
     $srv = lire('serveurs'); $id = (string)($j['id'] ?? '');
     if (!isset($srv[$id]) || !hash_equals($srv[$id]['jeton'], (string)($j['jeton'] ?? ''))) fin(401, ['erreur' => 'gardien inconnu']);
     return [$srv, $id];
+}
+
+function console_lire(string $u, string $k): array {
+    $ctx = stream_context_create(['http' => ['timeout' => 15, 'ignore_errors' => true, 'header' => "User-Agent: HNODE-GUARD-relais\r\n"], 'ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
+    $t = @file_get_contents($u . '?cle=' . rawurlencode($k), false, $ctx);
+    if ($t === false) return ['erreur' => 'console injoignable'];
+    $j = json_decode($t, true); if (!is_array($j)) return ['erreur' => 'réponse illisible de la console'];
+    return $j;
 }
 
 /** Historique : une mesure par minute sur 24 h, une par heure sur 7 jours. */
@@ -197,6 +205,25 @@ case 'commande': // le téléphone envoie une commande signée ; le relais la v�
     journal("commande $c → $sid");
     fin(200, ['ok' => true, 'info' => 'envoyée, le gardien l\'exécute dans la minute']);
 
+case 'console_regler': // adresse + clé de la porte en lecture seule de la console H-DRIVER (réglées depuis l'appli)
+    telephone_obligatoire($tel, $a, $corps);
+    $u = trim((string)($j['url'] ?? '')); $k = trim((string)($j['cle'] ?? ''));
+    if (!preg_match('~^https://[a-z0-9.-]+(:[0-9]+)?/[^\s]*hnode\.php$~i', $u)) fin(400, ['erreur' => 'adresse invalide : elle doit commencer par https:// et finir par api/hnode.php']);
+    if (!preg_match('/^[a-f0-9]{48}$/', $k)) fin(400, ['erreur' => 'clé invalide : copie-la dans la console, page Charge du serveur']);
+    $r = console_lire($u, $k); if (isset($r['erreur'])) fin(400, ['erreur' => 'la console refuse : ' . $r['erreur']]);
+    ecrire('console', ['url' => $u, 'cle' => $k]); @unlink(D . '/console_cache.json'); journal("console réglée $u");
+    fin(200, ['ok' => true]);
+
+case 'programmes': // état des programmes, chefs et garde-fous lu dans la console H-DRIVER (cache 30 s)
+    telephone_obligatoire($tel, $a, $corps);
+    $c = lire('console'); if (empty($c['url'])) fin(200, ['regle' => false]);
+    $cache = lire('console_cache'); if (!empty($cache['t']) && time() - (int)$cache['t'] < 30) fin(200, ['regle' => true] + $cache['r']);
+    $r = console_lire((string)$c['url'], (string)$c['cle']);
+    if (isset($r['erreur'])) fin(200, ['regle' => true, 'erreur' => $r['erreur']]);
+    ecrire('console_cache', ['t' => time(), 'r' => $r]);
+    histo_ajouter('hist_console', [time(), (float)($r['lignes']['24h'] ?? 0), (float)($r['lignes']['erreur'] ?? 0), (float)($r['avance']['faites'] ?? 0), (float)($r['journal']['tecas#24h'] ?? 0)]);
+    fin(200, ['regle' => true, 'courbes' => $courbes] + $r);
+
 default:
-    fin(404, ['erreur' => 'inconnu']);
+    fin(404, ['erreur' => 'le relais ne connaît pas « ' . $a . ' » : mets-le à jour (ligne maj_relais.sh sur le 212)']);
 }

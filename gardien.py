@@ -13,7 +13,7 @@ FENETRE = 300
 
 SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer_ip", "relancer_copie", "lancer_sauvegarde",
            "vider_cache_site", "maintenance_site", "renouveler_https", "scan_antivirus", "audit_anssi", "vpn_etat", "vpn_tester",
-           "vpn_relancer", "tester_restauration", "journal_apache", "journal_ssh", "relancer_apache", "debannir_f2b"}
+           "vpn_relancer", "tester_restauration", "journal_apache", "journal_ssh", "relancer_apache", "debannir_f2b", "journal_service"}
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
                "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien"}
@@ -112,6 +112,14 @@ def rapport(etat):
         r["sortant_ko_s"] = round((o - p[1]) / 1024 / (t - p[2]), 1)
     etat["net"] = [i, o, t]
     r["services"] = services()
+    # pour chaque programme : depuis quand il tourne, combien de redémarrages, dernier résultat
+    det = {}
+    for u in list(r["services"])[:30]:
+        ok, out = sh(["systemctl", "show", u, "-p", "ActiveEnterTimestamp", "-p", "NRestarts", "-p", "Result", "-p", "Description", "-p", "LastTriggerUSec"])
+        d = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+        det[u] = {"depuis": d.get("ActiveEnterTimestamp", ""), "redemarrages": int(d.get("NRestarts", "0") or 0) if (d.get("NRestarts", "0") or "0").isdigit() else 0,
+                  "resultat": d.get("Result", ""), "description": d.get("Description", "")[:80], "dernier_lancement": d.get("LastTriggerUSec", "")}
+    r["services_detail"] = det
     ok, out = sh("journalctl -u ssh -u sshd --since '-1 hour' --no-pager 2>/dev/null | grep -c 'Failed password\\|Invalid user'")
     r["ssh_echecs_1h"] = int(out) if out.isdigit() else 0
     ok, out = sh("ufw status 2>/dev/null | head -1")
@@ -293,6 +301,10 @@ def executer(conf, etat, c):
             return False, "pare-feu ufw absent"
         etat["confinement"] = True
         return sh("ufw allow 22/tcp && ufw allow 8443/tcp && ufw allow 51820/udp && ufw default deny incoming && ufw --force enable && ufw deny 80/tcp && ufw deny 443/tcp")
+    if cmd == "journal_service":
+        if p not in services():
+            return False, "programme inconnu sur ce serveur"
+        return sh(["journalctl", "-u", p, "-n", "200", "--no-pager", "-o", "short-iso"])
     if cmd == "journal_apache":
         return sh("tail -n 50 /var/log/apache2/error.log 2>/dev/null || tail -n 50 /var/log/nginx/error.log")
     if cmd == "journal_ssh":
