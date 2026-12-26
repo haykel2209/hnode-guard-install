@@ -4,6 +4,7 @@ set -e
 [ "$(id -u)" = 0 ] || { echo "Lance la ligne avec sudo."; exit 1; }
 command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3 >/dev/null; }
 command -v openssl >/dev/null || { apt-get update -qq && apt-get install -y -qq openssl >/dev/null; }
+command -v geoiplookup >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq geoip-bin geoip-database >/dev/null 2>&1 || true
 mkdir -p /opt/hnode-gardien && chmod 700 /opt/hnode-gardien
 cd /opt/hnode-gardien
 cat > config.json <<CFG

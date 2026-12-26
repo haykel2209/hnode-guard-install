@@ -13,10 +13,10 @@ FENETRE = 300
 
 SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer_ip", "relancer_copie", "lancer_sauvegarde",
            "vider_cache_site", "maintenance_site", "renouveler_https", "scan_antivirus", "audit_anssi", "vpn_etat", "vpn_tester",
-           "vpn_relancer", "tester_restauration"}
+           "vpn_relancer", "tester_restauration", "journal_apache", "journal_ssh", "relancer_apache", "debannir_f2b"}
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
-               "vpn_changer_cles", "basculer_jumeau", "revenir_principal"}
+               "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien"}
 SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
 
 
@@ -124,6 +124,47 @@ def rapport(etat):
     ok, out = sh(["ss", "-tlnH"])
     r["ports"] = sorted({l.split()[3].rsplit(":", 1)[-1] for l in out.splitlines() if len(l.split()) > 3})
     r["confinement"] = bool(etat.get("confinement"))
+    # processeur en % depuis la dernière mesure
+    try:
+        c = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+        tot, repos = sum(c), c[3] + (c[4] if len(c) > 4 else 0)
+        pc = etat.get("cpu")
+        if pc and tot > pc[0]:
+            r["cpu"] = round(100 * (1 - (repos - pc[1]) / (tot - pc[0])))
+        etat["cpu"] = [tot, repos]
+    except Exception:
+        pass
+    # programmes qui consomment le plus
+    ok, out = sh("ps -eo comm,%cpu,%mem --sort=-%cpu --no-headers | head -6")
+    r["processus"] = [{"nom": l.split()[0][:20], "cpu": float(l.split()[1]), "mem": float(l.split()[2])} for l in out.splitlines() if len(l.split()) >= 3]
+    # qui est connecté (sessions SSH ouvertes)
+    ok, out = sh("who --ips 2>/dev/null || who")
+    sess = []
+    for l in out.splitlines():
+        p = l.split()
+        if len(p) >= 4:
+            de = p[-1].strip("()") if len(p) >= 5 and ("." in p[-1] or ":" in p[-1].strip("()")) else ""
+            sess.append({"qui": p[0], "tty": p[1], "depuis": " ".join(p[2:4]), "de": de})
+    r["sessions"] = sess[:20]
+    # fail2ban : adresses bannies
+    if shutil.which("fail2ban-client"):
+        ok, out = sh("fail2ban-client status sshd 2>/dev/null")
+        m = re.search(r"Banned IP list:\s*(.*)", out); n = re.search(r"Total banned:\s*(\d+)", out)
+        r["f2b"] = {"actif": ok, "bannies": (m.group(1).split() if m else [])[:50], "total": int(n.group(1)) if n else 0}
+    # attaques : adresses qui ratent le plus (1 h), avec le pays si geoiplookup est là
+    ok, out = sh("journalctl -u ssh -u sshd --since '-1 hour' --no-pager 2>/dev/null | grep -oE 'from [0-9a-fA-F:.]+ port' | awk '{print $2}' | sort | uniq -c | sort -rn | head -40")
+    att = []
+    geo = shutil.which("geoiplookup")
+    for l in out.splitlines():
+        p = l.split()
+        if len(p) == 2:
+            pays = ""
+            if geo and len(att) < 40:
+                ok2, g = sh(["geoiplookup", p[1]], 5)
+                m = re.search(r"Country Edition: ([A-Z0-9]{2}),", g)
+                pays = m.group(1) if m and m.group(1) not in ("IP",) else ""
+            att.append({"ip": p[1], "n": int(p[0]), "pays": pays})
+    r["attaques"] = att
     r["heure"] = int(time.time())
     return r
 
@@ -252,6 +293,35 @@ def executer(conf, etat, c):
             return False, "pare-feu ufw absent"
         etat["confinement"] = True
         return sh("ufw allow 22/tcp && ufw allow 8443/tcp && ufw allow 51820/udp && ufw default deny incoming && ufw --force enable && ufw deny 80/tcp && ufw deny 443/tcp")
+    if cmd == "journal_apache":
+        return sh("tail -n 50 /var/log/apache2/error.log 2>/dev/null || tail -n 50 /var/log/nginx/error.log")
+    if cmd == "journal_ssh":
+        return sh("journalctl -u ssh -u sshd -n 50 --no-pager")
+    if cmd == "relancer_apache":
+        return sh("systemctl reload apache2 2>/dev/null || systemctl reload nginx")
+    if cmd == "debannir_f2b":
+        try:
+            ipaddress.ip_address(p)
+        except ValueError:
+            return False, "adresse invalide"
+        return sh(["fail2ban-client", "set", "sshd", "unbanip", p])
+    if cmd == "couper_session":
+        if not re.match(r"^pts/[0-9]{1,3}$", p):
+            return False, "session invalide (ex. pts/0)"
+        return sh(["pkill", "-KILL", "-t", p])
+    if cmd == "maj_gardien":
+        # nouvelle version du gardien, prise sur le dépôt public d'installation (HTTPS vérifié)
+        import urllib.request
+        try:
+            neuf = urllib.request.urlopen("https://raw.githubusercontent.com/haykel2209/hnode-guard-install/main/gardien.py", timeout=30).read()
+            compile(neuf, "gardien.py", "exec")
+        except Exception as e:
+            return False, "téléchargement refusé : %s" % e
+        open(os.path.join(DIR, "gardien.py.neuf"), "wb").write(neuf)
+        os.replace(os.path.join(DIR, "gardien.py.neuf"), os.path.join(DIR, "gardien.py"))
+        if not shutil.which("geoiplookup"):
+            sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq geoip-bin geoip-database", 300)
+        return True, "gardien mis à jour (%d octets)" % len(neuf)
     if cmd == "fin_confinement":
         etat["confinement"] = False
         return sh("ufw delete deny 80/tcp; ufw delete deny 443/tcp; ufw allow 80/tcp && ufw allow 443/tcp")

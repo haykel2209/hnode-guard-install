@@ -10,9 +10,9 @@ header('Cache-Control: no-store');
 
 const D = '/opt/hnode-relais';           // données, hors du dossier web
 const FENETRE = 300;                      // une demande signée vaut 5 minutes
-const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration'];
+const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b'];
 const SITES_DEFAUT = ['https://h-driver.fr','https://app.h-driver.fr','https://nodeway.h-driver.fr','https://nodusway.fr','https://hwatch.fr','https://roulezpourmoi.fr','https://chauffeurvtcbordeaux.fr','https://cloud.haykelbrini.eu','https://licences.haykelbrini.eu','https://batinode.nodusway.fr'];
-const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement'];
+const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien'];
 
 function lire(string $f, $defaut = []) { $p = D . "/$f.json"; return is_file($p) ? (json_decode((string)file_get_contents($p), true) ?? $defaut) : $defaut; }
 function ecrire(string $f, $v): void { $p = D . "/$f.json"; file_put_contents("$p.tmp", json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX); rename("$p.tmp", $p); }
@@ -44,6 +44,32 @@ function gardien_obligatoire(array $j): array {
     return [$srv, $id];
 }
 
+/** Historique : une mesure par minute sur 24 h, une par heure sur 7 jours. */
+function histo_ajouter(string $f, array $point): void {
+    $h = lire($f, ['m' => [], 'h' => []]); $t = (int)$point[0];
+    $der = end($h['m']); if ($der && $t - (int)$der[0] < 50) return; // déjà une mesure cette minute
+    $h['m'][] = $point; $h['m'] = array_values(array_filter($h['m'], fn($p) => $p[0] > $t - 86400));
+    $heure = intdiv($t, 3600) * 3600; $dh = end($h['h']);
+    if (!$dh || (int)$dh[0] !== $heure) $h['h'][] = array_merge([$heure], array_slice($point, 1));
+    else { $n = (int)($dh['n'] ?? 1); $moy = [$heure]; for ($i = 1; $i < count($point); $i++) $moy[] = round((($dh[$i] ?? 0) * $n + $point[$i]) / ($n + 1), 1); $moy['n'] = $n + 1; $h['h'][count($h['h']) - 1] = $moy; }
+    $h['h'] = array_values(array_filter($h['h'], fn($p) => $p[0] > $t - 7 * 86400));
+    ecrire($f, $h);
+}
+function histo_site(string $u, array $v): void {
+    $f = 'site_' . substr(hash('sha256', $u), 0, 16); $h = lire($f, ['m' => [], 'j' => []]); $t = (int)($v['t'] ?? time());
+    $ok = !empty($v['ok']) || !empty($v['protege']);
+    $h['m'][] = [$t, (int)($v['ms'] ?? 0), $ok ? 1 : 0]; $h['m'] = array_values(array_filter($h['m'], fn($p) => $p[0] > $t - 86400));
+    $j = date('Y-m-d', $t); $h['j'][$j] = [($h['j'][$j][0] ?? 0) + ($ok ? 1 : 0), ($h['j'][$j][1] ?? 0) + 1];
+    ksort($h['j']); $h['j'] = array_slice($h['j'], -30, null, true);
+    ecrire($f, $h);
+}
+function resume_site(string $u): array {
+    $h = lire('site_' . substr(hash('sha256', $u), 0, 16), ['m' => [], 'j' => []]);
+    $jours = []; $ok = 0; $tot = 0;
+    foreach ($h['j'] as $j => [$a, $b]) { $jours[] = $b ? round(100 * $a / $b, 1) : 100; $ok += $a; $tot += $b; }
+    return ['dispo30' => $tot ? round(100 * $ok / $tot, 2) : null, 'jours' => $jours, 'ms48' => array_map(fn($p) => $p[1], array_slice($h['m'], -48))];
+}
+
 switch ($a) {
 case 'appairer': // une seule fois : le téléphone donne ses deux clés publiques
     verrou_essais();
@@ -58,9 +84,19 @@ case 'appairer': // une seule fois : le téléphone donne ses deux clés publiqu
 case 'etat':
     telephone_obligatoire($tel, $a, $corps);
     $srv = lire('serveurs'); $out = [];
-    foreach ($srv as $id => $s) { unset($s['jeton']); $s['id'] = $id; $s['en_ligne'] = (time() - (int)($s['vu'] ?? 0)) < 180; $out[] = $s; }
+    foreach ($srv as $id => $s) { unset($s['jeton']); $s['id'] = $id; $s['en_ligne'] = (time() - (int)($s['vu'] ?? 0)) < 180;
+        $h = lire('hist_' . preg_replace('/[^a-f0-9]/', '', $id), ['m' => []]); $s['spark'] = array_map(fn($p) => $p[1], array_slice($h['m'], -60)); $out[] = $s; }
     $sites = lire('sites', SITES_DEFAUT); $se = lire('sites_etat');
-    fin(200, ['serveurs' => $out, 'resultats' => array_slice(lire('resultats'), -20), 'sites' => array_map(fn($u) => ['url' => $u] + ($se[$u] ?? []), $sites), 'heure' => time()]);
+    fin(200, ['serveurs' => $out, 'resultats' => array_slice(lire('resultats'), -30), 'sites' => array_map(fn($u) => ['url' => $u] + ($se[$u] ?? []) + resume_site($u), $sites), 'heure' => time()]);
+
+case 'historique': // courbes d'un serveur : direct (30 min), 1h, 24h (minutes) ou 7j (heures)
+    telephone_obligatoire($tel, $a, $corps);
+    $id = preg_replace('/[^a-f0-9]/', '', (string)($j['id'] ?? '')); $per = (string)($j['periode'] ?? '24h');
+    $h = lire('hist_' . $id, ['m' => [], 'h' => []]);
+    $duree = ['direct' => 1800, '1h' => 3600, '24h' => 86400][$per] ?? 86400; $depuis = time() - $duree;
+    $pts = $per === '7j' ? $h['h'] : array_values(array_filter($h['m'], fn($p) => $p[0] > $depuis));
+    if (count($pts) > 300) { $pas = (int)ceil(count($pts) / 300); $pts = array_values(array_filter($pts, fn($k) => $k % $pas === 0, ARRAY_FILTER_USE_KEY)); }
+    fin(200, ['periode' => $per, 'colonnes' => ['t', 'cpu', 'memoire', 'disque', 'entrant', 'sortant', 'ssh'], 'points' => array_map(fn($p) => array_values(array_filter($p, fn($k) => $k !== 'n', ARRAY_FILTER_USE_KEY)), $pts)]);
 
 case 'ligne': // ligne à coller sur un nouveau serveur (jeton valable 1 heure)
     telephone_obligatoire($tel, $a, $corps);
@@ -135,7 +171,9 @@ case 'rapport': // le gardien envoie son état et reçoit ses commandes en atten
     [$srv, $id] = gardien_obligatoire($j);
     $srv[$id]['rapport'] = is_array($j['rapport'] ?? null) ? $j['rapport'] : [];
     $srv[$id]['vu'] = time(); ecrire('serveurs', $srv);
-    if (is_array($j['sites'] ?? null)) { $se = lire('sites_etat'); foreach ($j['sites'] as $u => $v) if (is_array($v)) $se[(string)$u] = $v; ecrire('sites_etat', $se); }
+    $rp = $srv[$id]['rapport'];
+    histo_ajouter('hist_' . preg_replace('/[^a-f0-9]/', '', $id), [time(), (float)($rp['cpu'] ?? 0), (float)($rp['memoire'] ?? 0), (float)($rp['disque'] ?? 0), (float)($rp['entrant_ko_s'] ?? 0), (float)($rp['sortant_ko_s'] ?? 0), (float)($rp['ssh_echecs_1h'] ?? 0)]);
+    if (is_array($j['sites'] ?? null)) { $se = lire('sites_etat'); foreach ($j['sites'] as $u => $v) if (is_array($v)) { $se[(string)$u] = $v; histo_site((string)$u, $v); } ecrire('sites_etat', $se); }
     $premier = array_key_first($srv);
     $file = lire('file'); $mes = $file[$id] ?? []; unset($file[$id]); ecrire('file', $file);
     fin(200, ['commandes' => $mes, 'cle_lecture' => $tel['lecture'] ?? '', 'cle_commande' => $tel['commande'] ?? '', 'sites' => $id === $premier ? lire('sites', SITES_DEFAUT) : []]);

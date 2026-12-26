@@ -7,4 +7,5 @@ command -v qrencode >/dev/null || { apt-get update -qq && apt-get install -y -qq
 for f in api.php gardien.py gardien_installer.sh; do curl -fsS --max-time 60 "$SRC/$f" -o /var/www/hnode-relais/$f.new && mv /var/www/hnode-relais/$f.new /var/www/hnode-relais/$f; done
 chown root:www-data /var/www/hnode-relais/* && chmod 640 /var/www/hnode-relais/*
 [ -d /opt/hnode-gardien ] && cp /var/www/hnode-relais/gardien.py /opt/hnode-gardien/gardien.py && echo "== Gardien de ce serveur mis à jour aussi."
+command -v geoiplookup >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq geoip-bin geoip-database >/dev/null 2>&1 || true
 echo "== HNODE GUARD : relais mis à jour."
