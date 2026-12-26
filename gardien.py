@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""HNODE GUARD — gardien d'un serveur.
+Chaque minute : envoie l'état du serveur au relais (HTTPS, certificat épinglé),
+récupère les commandes, vérifie leur signature (clé du téléphone), exécute
+seulement la liste fermée, renvoie le résultat. Aucune porte n'est ouverte ici."""
+import hashlib, http.client, ipaddress, json, os, re, shutil, socket, ssl, subprocess, sys, tempfile, time, base64
+from urllib.parse import urlparse
+
+DIR = "/opt/hnode-gardien"
+CONF = os.path.join(DIR, "config.json")
+ETAT = os.path.join(DIR, "etat.json")
+FENETRE = 300
+
+SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer_ip", "relancer_copie", "lancer_sauvegarde",
+           "vider_cache_site", "maintenance_site", "renouveler_https", "scan_antivirus", "audit_anssi", "vpn_etat", "vpn_tester",
+           "vpn_relancer", "tester_restauration"}
+DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
+               "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
+               "vpn_changer_cles", "basculer_jumeau", "revenir_principal"}
+SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
+
+
+def lire(p, d):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except Exception:
+        return d
+
+
+def ecrire(p, v):
+    t = p + ".tmp"
+    with open(t, "w") as f:
+        json.dump(v, f)
+    os.chmod(t, 0o600)
+    os.replace(t, p)
+
+
+def sh(cmd, timeout=120):
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0, (r.stdout + r.stderr).strip()[-1800:]
+    except Exception as e:
+        return False, str(e)
+
+
+def appel(conf, action, donnees):
+    """POST JSON au relais. Le certificat doit être exactement celui épinglé."""
+    u = urlparse(conf["relais"])
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # remplacé par l'épinglage ci-dessous
+    c = http.client.HTTPSConnection(u.hostname, u.port or 443, context=ctx, timeout=30)
+    c.connect()
+    vu = hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest()
+    if vu != conf["pin"]:
+        c.close()
+        raise RuntimeError("certificat du relais inattendu : arrêt")
+    c.request("POST", "/?a=" + action, body=json.dumps(donnees), headers={"Content-Type": "application/json"})
+    r = c.getresponse()
+    texte = r.read().decode()
+    c.close()
+    return json.loads(texte or "{}")
+
+
+# ---------- état du serveur ----------
+def services():
+    ok, out = sh(["systemctl", "list-units", "--all", "--no-legend", "--plain", "--type=service,timer"])
+    res = {}
+    for l in out.splitlines():
+        p = l.split()
+        if p and SERVICES_SUIVIS.match(p[0]):
+            res[p[0]] = p[2] if len(p) > 2 else "?"
+    return res
+
+
+def reseau():
+    tot_in = tot_out = 0
+    for l in open("/proc/net/dev").read().splitlines()[2:]:
+        nom, v = l.split(":", 1)
+        if nom.strip() == "lo":
+            continue
+        c = v.split()
+        tot_in += int(c[0]); tot_out += int(c[8])
+    return tot_in, tot_out
+
+
+def rapport(etat):
+    r = {}
+    charge = open("/proc/loadavg").read().split()
+    r["charge"] = float(charge[0]); r["coeurs"] = os.cpu_count() or 1
+    mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if ":" in l}
+    r["memoire"] = round(100 * (1 - mem.get("MemAvailable", 0) / max(mem.get("MemTotal", 1), 1)))
+    du = shutil.disk_usage("/")
+    r["disque"] = round(100 * du.used / du.total); r["disque_libre_go"] = round(du.free / 1e9, 1)
+    r["depuis"] = int(float(open("/proc/uptime").read().split()[0]))
+    # prévision du disque : une mesure par jour, pente sur 14 jours
+    jour = time.strftime("%Y-%m-%d")
+    hist = etat.setdefault("disque_hist", {})
+    hist[jour] = du.used
+    for k in sorted(hist)[:-14]:
+        hist.pop(k)
+    ks = sorted(hist)
+    if len(ks) >= 3:
+        pente = (hist[ks[-1]] - hist[ks[0]]) / (len(ks) - 1)
+        r["disque_plein_jours"] = int(du.free / pente) if pente > 0 else None
+    # trafic par seconde depuis la dernière mesure
+    i, o = reseau(); t = time.time()
+    p = etat.get("net")
+    if p and t > p[2]:
+        r["entrant_ko_s"] = round((i - p[0]) / 1024 / (t - p[2]), 1)
+        r["sortant_ko_s"] = round((o - p[1]) / 1024 / (t - p[2]), 1)
+    etat["net"] = [i, o, t]
+    r["services"] = services()
+    ok, out = sh("journalctl -u ssh -u sshd --since '-1 hour' --no-pager 2>/dev/null | grep -c 'Failed password\\|Invalid user'")
+    r["ssh_echecs_1h"] = int(out) if out.isdigit() else 0
+    ok, out = sh("ufw status 2>/dev/null | head -1")
+    r["parefeu"] = "actif" if "active" in out and "inactive" not in out else "inactif"
+    if time.time() - etat.get("maj_t", 0) > 3600:
+        ok, out = sh("apt list --upgradable 2>/dev/null | grep -ci security", 90)
+        etat["maj_n"] = int(out) if out.isdigit() else 0
+        etat["maj_t"] = time.time()
+    r["maj_securite"] = etat.get("maj_n", 0)
+    ok, out = sh(["ss", "-tlnH"])
+    r["ports"] = sorted({l.split()[3].rsplit(":", 1)[-1] for l in out.splitlines() if len(l.split()) > 3})
+    r["confinement"] = bool(etat.get("confinement"))
+    r["heure"] = int(time.time())
+    return r
+
+
+# ---------- commandes ----------
+def verif_signature(conf, c):
+    cmd = c.get("cmd", "")
+    if cmd not in SIMPLES and cmd not in DANGEREUSES:
+        return "commande hors liste"
+    if abs(time.time() - int(c.get("ts", 0))) > FENETRE:
+        return "commande trop vieille"
+    if c.get("serveur") != conf.get("id"):
+        return "commande pour un autre serveur"
+    vus = conf.setdefault("nonces", [])
+    if c.get("nonce") in vus:
+        return "commande déjà jouée"
+    cle = conf["cle_commande"] if cmd in DANGEREUSES else conf["cle_lecture"]
+    donnee = "|".join([cmd, c.get("serveur", ""), str(c.get("param", "")), str(c.get("ts", "")), str(c.get("nonce", ""))])
+    with tempfile.TemporaryDirectory() as t:
+        pub = os.path.join(t, "k.pem"); dat = os.path.join(t, "d"); sig = os.path.join(t, "s")
+        open(pub, "w").write("-----BEGIN PUBLIC KEY-----\n" + "\n".join(cle[i:i + 64] for i in range(0, len(cle), 64)) + "\n-----END PUBLIC KEY-----\n")
+        open(dat, "w").write(donnee)
+        open(sig, "wb").write(base64.b64decode(c.get("sig", "")))
+        ok, _ = sh(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", sig, dat])
+    if not ok:
+        return "signature invalide"
+    vus.append(c.get("nonce")); del vus[:-500]
+    return None
+
+
+def ip_permise(ip, conf):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.is_private or a.is_loopback or a.is_link_local:
+        return False
+    relais = socket.gethostbyname(urlparse(conf["relais"]).hostname)
+    return ip != relais and ip not in conf.get("liste_blanche", [])
+
+
+def executer(conf, etat, c):
+    cmd, p = c["cmd"], str(c.get("param", "")).strip()
+    if cmd == "etat_complet":
+        return True, json.dumps(rapport(etat), ensure_ascii=False)
+    if cmd == "maj_securite":
+        return sh("DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y -qq upgrade", 900)
+    if cmd == "vider_tmp":
+        return sh("journalctl --vacuum-time=7d && apt-get clean && find /tmp -type f -atime +7 -delete; df -h /", 300)
+    if cmd == "scan_ports":
+        return sh(["ss", "-tlnp"])
+    if cmd == "relancer_copie":
+        return sh(["systemctl", "start", "--no-block", "hdriver-jumeau.service"])
+    if cmd == "lancer_sauvegarde":
+        return sh(["systemctl", "start", "--no-block", "hdriver-sauvegarde.service"])
+    if cmd == "redemarrer_service":
+        if p not in services():
+            return False, "service inconnu sur ce serveur"
+        return sh(["systemctl", "restart", p])
+    if cmd == "redemarrer_serveur":
+        return sh(["shutdown", "-r", "+1", "HNODE GUARD : redémarrage demandé"])
+    if cmd == "eteindre_serveur":
+        return sh(["shutdown", "-h", "+1", "HNODE GUARD : arrêt demandé"])
+    if cmd in ("bloquer_ip", "debloquer_ip"):
+        if not ip_permise(p, conf):
+            return False, "adresse refusée (invalide, privée, relais ou liste blanche)"
+        if not shutil.which("ufw"):
+            return False, "pare-feu ufw absent"
+        return sh(["ufw", "insert", "1", "deny", "from", p]) if cmd == "bloquer_ip" else sh(["ufw", "delete", "deny", "from", p])
+    if cmd == "confinement":
+        if not shutil.which("ufw"):
+            return False, "pare-feu ufw absent"
+        etat["confinement"] = True
+        return sh("ufw allow 22/tcp && ufw allow 8443/tcp && ufw allow 51820/udp && ufw default deny incoming && ufw --force enable && ufw deny 80/tcp && ufw deny 443/tcp")
+    if cmd == "fin_confinement":
+        etat["confinement"] = False
+        return sh("ufw delete deny 80/tcp; ufw delete deny 443/tcp; ufw allow 80/tcp && ufw allow 443/tcp")
+    return False, "pas encore disponible sur ce serveur (prochaine version)"
+
+
+def tourner():
+    conf = lire(CONF, {})
+    if not conf.get("id"):
+        print("gardien pas inscrit"); return
+    etat = lire(ETAT, {})
+    rep = appel(conf, "rapport", {"id": conf["id"], "jeton": conf["jeton"], "rapport": rapport(etat)})
+    # le téléphone a pu changer de clés : on suit le relais
+    for k in ("cle_lecture", "cle_commande"):
+        if rep.get(k):
+            conf[k] = rep[k]
+    for c in rep.get("commandes", []):
+        refus = verif_signature(conf, c)
+        ok, texte = (False, "refusée : " + refus) if refus else executer(conf, etat, c)
+        appel(conf, "resultat", {"id": conf["id"], "jeton": conf["jeton"], "cmd": c.get("cmd", ""), "ok": ok, "texte": texte})
+    ecrire(CONF, conf); ecrire(ETAT, etat)
+
+
+def inscrire():
+    conf = lire(CONF, {})
+    if conf.get("id"):
+        print("déjà inscrit"); return
+    rep = appel(conf, "inscrire", {"invite": conf.get("invite", ""), "nom": conf.get("nom", socket.gethostname())})
+    if not rep.get("id"):
+        sys.exit("inscription refusée : " + str(rep.get("erreur")))
+    conf.update({"id": rep["id"], "jeton": rep["jeton"], "cle_lecture": rep.get("cle_lecture", ""), "cle_commande": rep.get("cle_commande", "")})
+    conf.pop("invite", None)
+    ecrire(CONF, conf)
+    print("inscrit :", conf["nom"])
+
+
+if __name__ == "__main__":
+    {"inscrire": inscrire, "tourner": tourner}.get(sys.argv[1] if len(sys.argv) > 1 else "tourner", tourner)()
