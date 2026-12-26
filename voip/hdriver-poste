@@ -40,7 +40,7 @@ def ecrire_conf(p):
     for n, v in sorted(p.items()):
         nom = v['nom'].replace('"', '')
         l += [f'[{n}]', 'type=endpoint', 'context=hdriver', 'transport=transport-tls', 'disallow=all',
-              'allow=opus,g722,alaw,ulaw', 'media_encryption=sdes', 'media_encryption_optimistic=no',
+              'allow=opus,g722,alaw,ulaw,vp8,h264', 'media_encryption=sdes', 'media_encryption_optimistic=no',
               f'auth={n}-auth', f'aors={n}', f'callerid="{nom}" <{n}>', 'direct_media=no', 'rtp_symmetric=yes',
               'force_rport=yes', 'rewrite_contact=yes', 'send_pai=yes', '',
               f'[{n}-auth]', 'type=auth', 'auth_type=userpass', f'username={n}', f'password={v["mdp"]}', '',
@@ -81,10 +81,10 @@ def xml(n, v):
 <entry name="default_proxy" overwrite="true">0</entry>
 </section>
 <section name="video">
-<entry name="capture" overwrite="true">0</entry>
-<entry name="display" overwrite="true">0</entry>
+<entry name="capture" overwrite="true">1</entry>
+<entry name="display" overwrite="true">1</entry>
 <entry name="automatically_initiate" overwrite="true">0</entry>
-<entry name="automatically_accept" overwrite="true">0</entry>
+<entry name="automatically_accept" overwrite="true">1</entry>
 </section>
 <section name="proxy_0">
 <entry name="reg_proxy" overwrite="true">{e(f"<sip:{d}:5061;transport=tls>")}</entry>

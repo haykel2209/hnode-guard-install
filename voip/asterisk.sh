@@ -1,5 +1,5 @@
 #!/bin/bash
-# H-DRIVER : téléphonie Asterisk chiffrée (TLS + SRTP), voix seulement, numéros par pays, QR Linphone.
+# H-DRIVER : téléphonie Asterisk chiffrée (TLS + SRTP), vidéo pour les amis, numéros par pays, QR Linphone.
 # Usage : curl -fsSL .../voip/asterisk.sh | bash          (nom par défaut : tel.h-driver.fr)
 #         curl -fsSL .../voip/asterisk.sh | bash -s autre.nom.fr
 set -e
