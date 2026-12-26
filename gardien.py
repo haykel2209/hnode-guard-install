@@ -129,6 +129,14 @@ def rapport(etat):
 
 
 # ---------- sites (vérifiés par le premier serveur, chaque minute) ----------
+MARQUES_ANTI_ROBOT = (b"captcha", b"challenge", b"cf-chl", b"just a moment", b"checking your browser", b"verif", b"v\xc3\xa9rif",
+                      b"robot", b"bot protection", b"anti-bot", b"anubis", b"tiger", b"sgcaptcha", b"ddos")
+
+def test_anti_robot(corps):
+    c = (corps or b"")[:65536].lower()
+    return any(m in c for m in MARQUES_ANTI_ROBOT)
+
+
 def verifier_site(url, avant):
     import urllib.request
     from datetime import datetime, timezone
@@ -144,13 +152,21 @@ def verifier_site(url, avant):
     except Exception as e:
         r["ok"] = False; r["erreur"] = "nom introuvable"; return r
     t0 = time.time()
+    # Navigateur ordinaire : certaines protections ferment la porte aux robots inconnus.
+    tete = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36 HNODE-GUARD/1",
+            "Accept": "text/html,*/*", "Accept-Language": "fr-FR,fr;q=0.9"}
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "HNODE-GUARD/1"})
+        req = urllib.request.Request(url, headers=tete)
         with urllib.request.urlopen(req, timeout=15) as x:
             r["code"] = x.status
         r["ok"] = True
     except urllib.error.HTTPError as e:
         r["code"] = e.code; r["ok"] = e.code < 500
+        try: corps = e.read(65536)
+        except Exception: corps = b""
+        # Page de test de sécurité (captcha, « vérification ») : le site répond, il est juste protégé.
+        if e.code in (403, 409, 429, 503) and test_anti_robot(corps): r["ok"] = True; r["protege"] = True
+        if not r["ok"]: r["erreur"] = "code %d" % e.code
     except Exception as e:
         r["ok"] = False; r["erreur"] = str(e)[:120]
     r["ms"] = int((time.time() - t0) * 1000)
