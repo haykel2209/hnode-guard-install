@@ -10,13 +10,16 @@ DIR = "/opt/hnode-gardien"
 CONF = os.path.join(DIR, "config.json")
 ETAT = os.path.join(DIR, "etat.json")
 FENETRE = 300
+POSTE = "/usr/local/sbin/hdriver-poste"
+NUMERO = re.compile(r"^[1-9][0-9]{2,8}$")
 
 SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer_ip", "relancer_copie", "lancer_sauvegarde",
            "vider_cache_site", "maintenance_site", "renouveler_https", "scan_antivirus", "audit_anssi", "vpn_etat", "vpn_tester",
-           "vpn_relancer", "tester_restauration", "journal_apache", "journal_ssh", "relancer_apache", "debannir_f2b", "journal_service"}
+           "vpn_relancer", "tester_restauration", "journal_apache", "journal_ssh", "relancer_apache", "debannir_f2b", "journal_service", "tel_journal"}
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
-               "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien"}
+               "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien",
+               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer"}
 SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
 
 
@@ -173,6 +176,13 @@ def rapport(etat):
                 pays = m.group(1) if m and m.group(1) not in ("IP",) else ""
             att.append({"ip": p[1], "n": int(p[0]), "pays": pays})
     r["attaques"] = att
+    # téléphonie (Asterisk H-DRIVER) si elle est installée sur ce serveur
+    if os.path.exists(POSTE):
+        ok, out = sh([POSTE, "etat"], 15)
+        try:
+            r["tel"] = json.loads(out) if ok else {"erreur": out[-200:]}
+        except ValueError:
+            r["tel"] = {"erreur": "réponse illisible"}
     r["heure"] = int(time.time())
     return r
 
@@ -331,13 +341,84 @@ def executer(conf, etat, c):
             return False, "téléchargement refusé : %s" % e
         open(os.path.join(DIR, "gardien.py.neuf"), "wb").write(neuf)
         os.replace(os.path.join(DIR, "gardien.py.neuf"), os.path.join(DIR, "gardien.py"))
+        # la commande de téléphonie suit aussi, si elle est installée ici
+        if os.path.exists(POSTE):
+            try:
+                tp = urllib.request.urlopen("https://raw.githubusercontent.com/haykel2209/hnode-guard-install/main/voip/hdriver-poste", timeout=30).read()
+                compile(tp, "hdriver-poste", "exec")
+                open(POSTE + ".neuf", "wb").write(tp); os.chmod(POSTE + ".neuf", 0o700); os.replace(POSTE + ".neuf", POSTE)
+                sh([sys.executable, "-c", "import importlib.machinery as m,importlib.util as u;l=m.SourceFileLoader('hp','%s');s=u.spec_from_loader('hp',l);x=u.module_from_spec(s);l.exec_module(x);x.ecrire_conf(x.charger())" % POSTE], 60)
+            except Exception:
+                pass
         if not shutil.which("geoiplookup"):
             sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq geoip-bin geoip-database", 300)
         return True, "gardien mis à jour (%d octets)" % len(neuf)
+    if cmd.startswith("tel_"):
+        if not os.path.exists(POSTE):
+            return False, "pas de téléphonie sur ce serveur"
+        if cmd == "tel_journal":
+            return sh("tail -n 60 /var/log/asterisk/messages.log 2>/dev/null | cut -c1-160 | tail -c 1800", 20)
+        n, _, nom = p.partition("|")
+        if not NUMERO.match(n):
+            return False, "numéro refusé (3 à 9 chiffres, sans 0 devant)"
+        if cmd == "tel_supprimer":
+            return sh([POSTE, "supprimer", n], 30)
+        if cmd == "tel_ajouter":
+            nom = re.sub(r"[^\w '.-]", "", nom, flags=re.UNICODE).strip()[:30]
+            if not nom:
+                return False, "nom manquant"
+            ok, out = sh([POSTE, "ajouter", n, nom, "--json"], 40)
+        elif cmd == "tel_qr":
+            ok, out = sh([POSTE, "qr", n, "--json"], 40)
+        else:
+            ok, out = sh([POSTE, "manuel", n, "--json"], 20)
+        if not ok:
+            return False, out[-300:]
+        try:
+            j = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return False, "réponse illisible"
+        texte = ("Réglage à la main prêt pour " if cmd == "tel_manuel" else "QR prêt pour ") + n
+        return True, {"texte": texte, "secret": json.dumps(j, ensure_ascii=False)}
     if cmd == "fin_confinement":
         etat["confinement"] = False
         return sh("ufw delete deny 80/tcp; ufw delete deny 443/tcp; ufw allow 80/tcp && ufw allow 443/tcp")
     return False, "pas encore disponible sur ce serveur (prochaine version)"
+
+
+F2B_JAIL = "/etc/fail2ban/jail.d/hnode-progressif.conf"
+F2B_BASE = "/etc/fail2ban/fail2ban.d/hnode-progressif.local"
+
+def f2b_progressif(conf, freres):
+    """Bannissement qui grossit : 10 min, 1 h, 1 jour, 1 semaine. Jamais définitif.
+    Les serveurs HNODE (et le relais) ne se bannissent jamais entre eux."""
+    if not shutil.which("fail2ban-client") or not os.path.isdir("/etc/fail2ban/jail.d"):
+        return
+    ips = ["127.0.0.1/8", "::1"]
+    for x in freres + conf.get("liste_blanche", []):
+        try:
+            ips.append(str(ipaddress.ip_address(x)))
+        except ValueError:
+            pass
+    jail = ("# HNODE GUARD : écrit par le gardien\n[DEFAULT]\nbantime = 10m\nbantime.increment = true\n"
+            "bantime.multipliers = 1 6 144 1008\nbantime.maxtime = 1w\nignoreip = %s\n" % " ".join(sorted(set(ips))))
+    base = "# HNODE GUARD : garder l'historique 8 jours pour le bannissement progressif\n[Definition]\ndbpurgeage = 8d\n"
+    avant = {f: (open(f).read() if os.path.exists(f) else None) for f in (F2B_JAIL, F2B_BASE)}
+    if avant[F2B_JAIL] == jail and avant[F2B_BASE] == base:
+        return
+    os.makedirs(os.path.dirname(F2B_BASE), exist_ok=True)
+    open(F2B_JAIL, "w").write(jail); open(F2B_BASE, "w").write(base)
+    ok, _ = sh(["fail2ban-client", "-t"], 60)
+    if ok:
+        ok, _ = sh(["fail2ban-client", "reload"], 60)
+    if not ok:  # on remet comme avant, fail2ban ne doit jamais tomber à cause de nous
+        for f, v in avant.items():
+            if v is None:
+                if os.path.exists(f):
+                    os.remove(f)
+            else:
+                open(f, "w").write(v)
+        sh(["fail2ban-client", "reload"], 60)
 
 
 def tourner():
@@ -350,6 +431,10 @@ def tourner():
         avant = etat.get("sites_avant", {})
         res = {u: verifier_site(u, avant.get(u, {})) for u in rep["sites"][:40]}
         etat["sites_avant"] = res; etat["sites_res"] = res
+    try:
+        f2b_progressif(conf, rep.get("freres", []))
+    except Exception:
+        pass
     # le téléphone a pu changer de clés : on suit le relais
     for k in ("cle_lecture", "cle_commande"):
         if rep.get(k):
@@ -357,7 +442,12 @@ def tourner():
     for c in rep.get("commandes", []):
         refus = verif_signature(conf, c)
         ok, texte = (False, "refusée : " + refus) if refus else executer(conf, etat, c)
-        appel(conf, "resultat", {"id": conf["id"], "jeton": conf["jeton"], "cmd": c.get("cmd", ""), "ok": ok, "texte": texte})
+        res = {"id": conf["id"], "jeton": conf["jeton"], "cmd": c.get("cmd", ""), "ok": ok, "nonce": str(c.get("nonce", ""))}
+        if isinstance(texte, dict):
+            res["texte"] = texte["texte"]; res["secret"] = texte["secret"]
+        else:
+            res["texte"] = texte
+        appel(conf, "resultat", res)
     ecrire(CONF, conf); ecrire(ETAT, etat)
 
 

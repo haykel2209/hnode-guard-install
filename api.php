@@ -10,9 +10,9 @@ header('Cache-Control: no-store');
 
 const D = '/opt/hnode-relais';           // données, hors du dossier web
 const FENETRE = 300;                      // une demande signée vaut 5 minutes
-const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b','journal_service'];
+const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b','journal_service','tel_journal'];
 const SITES_DEFAUT = ['https://h-driver.fr','https://app.h-driver.fr','https://nodeway.h-driver.fr','https://nodusway.fr','https://hwatch.fr','https://roulezpourmoi.fr','https://chauffeurvtcbordeaux.fr','https://cloud.haykelbrini.eu','https://licences.haykelbrini.eu','https://batinode.nodusway.fr'];
-const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien'];
+const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien','tel_ajouter','tel_qr','tel_manuel','tel_supprimer'];
 
 function lire(string $f, $defaut = []) { $p = D . "/$f.json"; return is_file($p) ? (json_decode((string)file_get_contents($p), true) ?? $defaut) : $defaut; }
 function ecrire(string $f, $v): void { $p = D . "/$f.json"; file_put_contents("$p.tmp", json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX); rename("$p.tmp", $p); }
@@ -178,19 +178,38 @@ case 'inscrire': // le gardien échange son invitation contre un jeton personnel
 case 'rapport': // le gardien envoie son état et reçoit ses commandes en attente
     [$srv, $id] = gardien_obligatoire($j);
     $srv[$id]['rapport'] = is_array($j['rapport'] ?? null) ? $j['rapport'] : [];
-    $srv[$id]['vu'] = time(); ecrire('serveurs', $srv);
+    $srv[$id]['vu'] = time();
+    $ipg = (string)($_SERVER['REMOTE_ADDR'] ?? ''); if (filter_var($ipg, FILTER_VALIDATE_IP)) $srv[$id]['ip'] = $ipg;
+    ecrire('serveurs', $srv);
     $rp = $srv[$id]['rapport'];
     histo_ajouter('hist_' . preg_replace('/[^a-f0-9]/', '', $id), [time(), (float)($rp['cpu'] ?? 0), (float)($rp['memoire'] ?? 0), (float)($rp['disque'] ?? 0), (float)($rp['entrant_ko_s'] ?? 0), (float)($rp['sortant_ko_s'] ?? 0), (float)($rp['ssh_echecs_1h'] ?? 0)]);
     if (is_array($j['sites'] ?? null)) { $se = lire('sites_etat'); foreach ($j['sites'] as $u => $v) if (is_array($v)) { $se[(string)$u] = $v; histo_site((string)$u, $v); } ecrire('sites_etat', $se); }
     $premier = array_key_first($srv);
     $file = lire('file'); $mes = $file[$id] ?? []; unset($file[$id]); ecrire('file', $file);
-    fin(200, ['commandes' => $mes, 'cle_lecture' => $tel['lecture'] ?? '', 'cle_commande' => $tel['commande'] ?? '', 'sites' => $id === $premier ? lire('sites', SITES_DEFAUT) : []]);
+    $freres = array_values(array_unique(array_filter(array_map(fn($s) => (string)($s['ip'] ?? ''), $srv))));
+    $ipr = (string)($_SERVER['SERVER_ADDR'] ?? ''); if (filter_var($ipr, FILTER_VALIDATE_IP)) $freres[] = $ipr;
+    fin(200, ['commandes' => $mes, 'cle_lecture' => $tel['lecture'] ?? '', 'cle_commande' => $tel['commande'] ?? '', 'sites' => $id === $premier ? lire('sites', SITES_DEFAUT) : [], 'freres' => array_values(array_unique($freres))]);
 
 case 'resultat':
     [$srv, $id] = gardien_obligatoire($j);
-    $r = lire('resultats'); $r[] = ['serveur' => $srv[$id]['nom'], 'cmd' => (string)($j['cmd'] ?? ''), 'ok' => (bool)($j['ok'] ?? false), 'texte' => mb_substr((string)($j['texte'] ?? ''), 0, 2000), 'heure' => date('c')];
+    $nonce = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($j['nonce'] ?? ''));
+    if ($nonce !== '' && isset($j['secret']) && is_string($j['secret'])) {
+        $sec = array_filter(lire('secrets'), fn($x) => time() - (int)($x['t'] ?? 0) < 900);
+        $sec[$nonce] = ['t' => time(), 'v' => mb_substr($j['secret'], 0, 2000)]; ecrire('secrets', $sec); @chmod(D . '/secrets.json', 0600);
+    }
+    $r = lire('resultats'); $r[] = ['serveur' => $srv[$id]['nom'], 'cmd' => (string)($j['cmd'] ?? ''), 'ok' => (bool)($j['ok'] ?? false), 'texte' => mb_substr((string)($j['texte'] ?? ''), 0, 2000), 'heure' => date('c'), 'nonce' => $nonce];
     ecrire('resultats', array_slice($r, -100)); journal("résultat {$srv[$id]['nom']} " . ($j['cmd'] ?? ''));
     fin(200, ['ok' => true]);
+
+case 'secret': // QR ou réglage à la main : donné une seule fois au téléphone, puis effacé (15 min max)
+    telephone_obligatoire($tel, $a, $corps);
+    $nonce = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($j['nonce'] ?? ''));
+    $sec = array_filter(lire('secrets'), fn($x) => time() - (int)($x['t'] ?? 0) < 900);
+    $res = null; foreach (lire('resultats') as $x) if ($nonce !== '' && ($x['nonce'] ?? '') === $nonce) $res = $x;
+    if (!isset($sec[$nonce])) { ecrire('secrets', $sec); fin(200, ['pret' => $res !== null, 'ok' => $res['ok'] ?? null, 'texte' => $res['texte'] ?? '']); }
+    $v = $sec[$nonce]['v']; unset($sec[$nonce]); ecrire('secrets', $sec);
+    journal('secret remis au téléphone');
+    fin(200, ['pret' => true, 'ok' => true, 'secret' => $v, 'texte' => $res['texte'] ?? '']);
 
 case 'commande': // le téléphone envoie une commande signée ; le relais la vérifie, le gardien la revérifie
     telephone_obligatoire($tel, $a, $corps);

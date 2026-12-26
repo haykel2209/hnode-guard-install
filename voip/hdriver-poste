@@ -40,7 +40,7 @@ def ecrire_conf(p):
     for n, v in sorted(p.items()):
         nom = v['nom'].replace('"', '')
         l += [f'[{n}]', 'type=endpoint', 'context=hdriver', 'transport=transport-tls', 'disallow=all',
-              'allow=opus,g722,alaw,ulaw,vp8,h264', 'media_encryption=sdes', 'media_encryption_optimistic=no',
+              'allow=opus,g722,alaw,ulaw', 'media_encryption=sdes', 'media_encryption_optimistic=no',
               f'auth={n}-auth', f'aors={n}', f'callerid="{nom}" <{n}>', 'direct_media=no', 'rtp_symmetric=yes',
               'force_rport=yes', 'rewrite_contact=yes', 'send_pai=yes', '',
               f'[{n}-auth]', 'type=auth', 'auth_type=userpass', f'username={n}', f'password={v["mdp"]}', '',
@@ -81,9 +81,10 @@ def xml(n, v):
 <entry name="default_proxy" overwrite="true">0</entry>
 </section>
 <section name="video">
-<entry name="capture" overwrite="true">1</entry>
-<entry name="display" overwrite="true">1</entry>
-<entry name="automatically_accept" overwrite="true">1</entry>
+<entry name="capture" overwrite="true">0</entry>
+<entry name="display" overwrite="true">0</entry>
+<entry name="automatically_initiate" overwrite="true">0</entry>
+<entry name="automatically_accept" overwrite="true">0</entry>
 </section>
 <section name="proxy_0">
 <entry name="reg_proxy" overwrite="true">{e(f"<sip:{d}:5061;transport=tls>")}</entry>
@@ -111,7 +112,7 @@ def ufw(action):
         else:
             subprocess.run(['ufw', 'delete', 'allow', f'{PORT}/tcp'], capture_output=True)
 
-def qr(n):
+def qr(n, js=False):
     p = charger()
     if n not in p:
         sys.exit('Numéro inconnu : ' + n)
@@ -138,7 +139,13 @@ def qr(n):
     try:
         srv = http.server.HTTPServer(('0.0.0.0', PORT), H)
     except OSError:
-        sys.exit('Un autre QR est déjà affiché. Attends qu\'il soit scanné ou expiré (10 min), puis recommence.')
+        # un ancien QR attend encore : le nouveau le remplace
+        if not arreter_ancien_qr():
+            sys.exit('Un autre QR est déjà affiché. Attends qu\'il soit scanné ou expiré (10 min), puis recommence.')
+        try:
+            srv = http.server.HTTPServer(('0.0.0.0', PORT), H)
+        except OSError:
+            sys.exit('Le port du QR est occupé. Réessaie dans une minute.')
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     # le serveur est prêt : on change le mot de passe seulement maintenant
     p[n]['mdp'] = mdp(); p[n]['qr'] = int(time.time())
@@ -147,6 +154,29 @@ def qr(n):
     srv.timeout = 2
     url = f'https://{d}:{PORT}/p/{jeton}'
     ufw('ouvrir')
+    if js:
+        fin = int(time.time()) + DUREE
+        etat_qr(n, 'attente', fin)
+        print(json.dumps({'numero': n, 'nom': p[n]['nom'], 'url': url, 'expire': fin}, ensure_ascii=False), flush=True)
+        if os.fork() > 0:
+            os._exit(0)
+        os.setsid()
+        nul = os.open(os.devnull, os.O_RDWR)
+        for f in (0, 1, 2):
+            os.dup2(nul, f)
+        etat_qr(n, 'attente', fin)
+        import signal
+        signal.signal(signal.SIGTERM, lambda *x: sys.exit(0))
+        try:
+            while not etat['servi'] and time.time() < fin:
+                try:
+                    srv.handle_request()
+                except Exception:
+                    pass
+            etat_qr(n, 'scanne' if etat['servi'] else 'expire', fin)
+        finally:
+            srv.server_close(); ufw('fermer')
+        os._exit(0)
     try:
         print(f'\n  Numéro {n} · {p[n]["nom"]}')
         print('  Sur son téléphone : Linphone → « Scanner un code QR »\n')
@@ -167,10 +197,35 @@ def qr(n):
     finally:
         srv.server_close(); ufw('fermer')
 
-def manuel(n):
+QRF = D + '/qr.json'
+
+def etat_qr(n, e, fin):
+    with open(QRF + '.tmp', 'w') as f:
+        json.dump({'numero': n, 'etat': e, 'expire': fin, 't': int(time.time()), 'pid': os.getpid()}, f)
+    os.replace(QRF + '.tmp', QRF)
+
+def arreter_ancien_qr():
+    try:
+        q = json.load(open(QRF)); pid = int(q.get('pid', 0))
+        if q.get('etat') != 'attente' or pid <= 1 or b'hdriver-poste' not in open(f'/proc/{pid}/cmdline', 'rb').read():
+            return False
+        os.kill(pid, 15)
+        for _ in range(20):
+            time.sleep(0.2)
+            if not os.path.exists(f'/proc/{pid}'):
+                break
+        etat_qr(q['numero'], 'remplace', q.get('expire', 0))
+        return True
+    except Exception:
+        return False
+
+def manuel(n, js=False):
     p = charger()
     if n not in p:
         sys.exit('Numéro inconnu : ' + n)
+    if js:
+        print(json.dumps({'numero': n, 'nom': p[n]['nom'], 'mdp': p[n]['mdp'], 'domaine': dom(), 'transport': 'TLS', 'srtp': True}, ensure_ascii=False))
+        return
     print(f'''Réglage à la main dans Linphone (compte SIP tiers) pour {n} · {p[n]["nom"]} :
   Nom d'utilisateur : {n}
   Mot de passe      : {p[n]["mdp"]}
@@ -179,7 +234,7 @@ def manuel(n):
   Puis dans Linphone : Réglages → Appels → Chiffrement du média : SRTP (obligatoire, sinon l'appel ne passe pas).
 Ne recopie ce mot de passe nulle part ailleurs.''')
 
-def ajouter(arg, nom):
+def ajouter(arg, nom, js=False):
     p = charger()
     n = arg
     if not FORMAT.match(n):
@@ -188,8 +243,9 @@ def ajouter(arg, nom):
         sys.exit(f'Le {n} existe déjà ({p[n]["nom"]}). Pour un nouveau QR : hdriver-poste qr {n}')
     p[n] = {'nom': propre(nom), 'mdp': mdp(), 'cree': int(time.time())}
     sauver(p); ecrire_conf(p)
-    print(f'Numéro {n} créé pour {p[n]["nom"]}.')
-    qr(n)
+    if not js:
+        print(f'Numéro {n} créé pour {p[n]["nom"]}.')
+    qr(n, js)
 
 def supprimer(n):
     p = charger()
@@ -200,7 +256,32 @@ def supprimer(n):
 
 def etat_json():
     p = charger(); c = connectes()
-    print(json.dumps([{'numero': n, 'nom': v['nom'], 'connecte': n in c} for n, v in sorted(p.items())], ensure_ascii=False))
+    try:
+        q = json.load(open(QRF))
+        if time.time() - q.get('t', 0) > 3600:
+            q = None
+    except Exception:
+        q = None
+    def lance(c):
+        try:
+            return subprocess.run(c, capture_output=True, text=True, timeout=10)
+        except Exception:
+            return subprocess.CompletedProcess(c, 1, '', '')
+    actif = lance(['systemctl', 'is-active', '--quiet', 'asterisk']).returncode == 0 or bool(lance(['pgrep', '-x', 'asterisk']).stdout)
+    jours = None
+    try:
+        d = dom()
+        r = lance(['openssl', 'x509', '-enddate', '-noout', '-in', f'/etc/letsencrypt/live/{d}/fullchain.pem']).stdout
+        import email.utils
+        fin = email.utils.parsedate_to_datetime(r.split('=', 1)[1].strip().replace(' GMT', ' +0000'))
+        jours = int((fin.timestamp() - time.time()) // 86400)
+    except Exception:
+        d = ''
+    tls = 'transport-tls' in lance(['asterisk', '-rx', 'pjsip show transports']).stdout
+    ban = lance(['fail2ban-client', 'status', 'asterisk']).stdout
+    m = re.search(r'Total banned:\s*(\d+)', ban)
+    print(json.dumps({'asterisk': actif, 'tls': tls, 'domaine': d, 'certificat_jours': jours, 'bannies': int(m.group(1)) if m else None,
+                      'qr': q, 'postes': [{'numero': n, 'nom': v['nom'], 'connecte': n in c} for n, v in sorted(p.items())]}, ensure_ascii=False))
 
 AIDE = '''hdriver-poste : les numéros de téléphone H-DRIVER
   hdriver-poste ajouter 216001 "Nom Prénom"   nouveau numéro (3 à 9 chiffres, au choix) + QR
@@ -213,6 +294,8 @@ if __name__ == '__main__':
     if os.geteuid() != 0:
         sys.exit('Lance-le en root.')
     a = sys.argv[1:]
+    js = '--json' in a
+    a = [x for x in a if x != '--json']
     if not a:
         print(AIDE)
     elif a[0] == 'liste':
@@ -220,11 +303,11 @@ if __name__ == '__main__':
     elif a[0] == 'etat':
         etat_json()
     elif a[0] == 'ajouter' and len(a) >= 3:
-        ajouter(a[1], ' '.join(a[2:]))
+        ajouter(a[1], ' '.join(a[2:]), js)
     elif a[0] == 'manuel' and len(a) == 2:
-        manuel(a[1])
+        manuel(a[1], js)
     elif a[0] == 'qr' and len(a) == 2:
-        qr(a[1])
+        qr(a[1], js)
     elif a[0] == 'supprimer' and len(a) == 2:
         supprimer(a[1])
     else:
