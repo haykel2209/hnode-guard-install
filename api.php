@@ -11,7 +11,8 @@ header('Cache-Control: no-store');
 const D = '/opt/hnode-relais';           // données, hors du dossier web
 const FENETRE = 300;                      // une demande signée vaut 5 minutes
 const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration'];
-const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement'];
+const SITES_DEFAUT = ['https://h-driver.fr','https://app.h-driver.fr','https://nodeway.h-driver.fr','https://nodusway.fr','https://hwatch.fr','https://roulezpourmoi.fr','https://chauffeurvtcbordeaux.fr','https://cloud.haykelbrini.eu','https://licences.haykelbrini.eu','https://batinode.nodusway.fr'];
+const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement'];
 
 function lire(string $f, $defaut = []) { $p = D . "/$f.json"; return is_file($p) ? (json_decode((string)file_get_contents($p), true) ?? $defaut) : $defaut; }
 function ecrire(string $f, $v): void { $p = D . "/$f.json"; file_put_contents("$p.tmp", json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX); rename("$p.tmp", $p); }
@@ -58,7 +59,8 @@ case 'etat':
     telephone_obligatoire($tel, $a, $corps);
     $srv = lire('serveurs'); $out = [];
     foreach ($srv as $id => $s) { unset($s['jeton']); $s['id'] = $id; $s['en_ligne'] = (time() - (int)($s['vu'] ?? 0)) < 180; $out[] = $s; }
-    fin(200, ['serveurs' => $out, 'resultats' => array_slice(lire('resultats'), -20), 'heure' => time()]);
+    $sites = lire('sites', SITES_DEFAUT); $se = lire('sites_etat');
+    fin(200, ['serveurs' => $out, 'resultats' => array_slice(lire('resultats'), -20), 'sites' => array_map(fn($u) => ['url' => $u] + ($se[$u] ?? []), $sites), 'heure' => time()]);
 
 case 'ligne': // ligne à coller sur un nouveau serveur (jeton valable 1 heure)
     telephone_obligatoire($tel, $a, $corps);
@@ -76,6 +78,44 @@ case 'installer': // script du gardien, avec son jeton d'invitation
     echo strtr($script, ['@@RELAIS@@' => "https://$hote:8443/", '@@INVITE@@' => $t, '@@PIN@@' => (string)($conf['pin_sha256'] ?? ''), '@@PINCURL@@' => (string)($conf['pin_curl'] ?? '')]);
     exit;
 
+case 'demande': // un nouveau serveur demande à entrer ; il affiche un QR que le téléphone scanne
+    $dm = lire('demandes'); foreach ($dm as $k => $v) if ($v['exp'] < time()) unset($dm[$k]);
+    if (count($dm) > 20) fin(429, ['erreur' => 'trop de demandes en cours']);
+    $d = bin2hex(random_bytes(8)); $c = strtoupper(bin2hex(random_bytes(3)));
+    $dm[$d] = ['code' => $c, 'nom' => mb_substr(preg_replace('/[^\p{L}\p{N} ._-]/u', '', (string)($j['nom'] ?? 'serveur')), 0, 40), 'exp' => time() + 900, 'invite' => null];
+    ecrire('demandes', $dm);
+    fin(200, ['d' => $d, 'code' => $c]);
+
+case 'attente': // le nouveau serveur attend l'accord du téléphone
+    $dm = lire('demandes'); $d = (string)($_GET['d'] ?? '');
+    if (!isset($dm[$d]) || $dm[$d]['exp'] < time()) fin(404, ['erreur' => 'demande expirée']);
+    if (!hash_equals($dm[$d]['code'], (string)($_GET['c'] ?? ''))) fin(403, ['erreur' => 'code faux']);
+    if (!$dm[$d]['invite']) fin(202, ['attente' => true]);
+    $inv = $dm[$d]['invite']; unset($dm[$d]); ecrire('demandes', $dm);
+    fin(200, ['invite' => $inv, 'pin' => (string)($conf['pin_sha256'] ?? ''), 'pin_curl' => (string)($conf['pin_curl'] ?? '')]);
+
+case 'approuver': // le téléphone a scanné le QR et posé l'empreinte
+    telephone_obligatoire($tel, $a, $corps);
+    $d = (string)($j['d'] ?? ''); $c = (string)($j['code'] ?? ''); $ts = (int)($j['ts'] ?? 0);
+    if (abs(time() - $ts) > FENETRE) fin(401, ['erreur' => 'trop vieux']);
+    if (!verif($tel['commande'] ?? '', "approuver|$d|$c|$ts", (string)($j['sig'] ?? ''))) fin(401, ['erreur' => 'empreinte obligatoire']);
+    $dm = lire('demandes');
+    if (!isset($dm[$d]) || $dm[$d]['exp'] < time() || !hash_equals($dm[$d]['code'], $c)) fin(404, ['erreur' => 'demande inconnue ou expirée']);
+    $t = bin2hex(random_bytes(16)); $inv = lire('invitations'); $inv[$t] = time() + 900; ecrire('invitations', $inv);
+    $dm[$d]['invite'] = $t; ecrire('demandes', $dm);
+    journal("serveur approuvé : {$dm[$d]['nom']}");
+    fin(200, ['ok' => true, 'nom' => $dm[$d]['nom']]);
+
+case 'site_ajouter':
+case 'site_retirer':
+    telephone_obligatoire($tel, $a, $corps);
+    $u = trim((string)($j['url'] ?? ''));
+    if (!preg_match('~^https?://[a-z0-9.-]+(:[0-9]+)?(/[^\s]*)?$~i', $u)) fin(400, ['erreur' => 'adresse de site invalide']);
+    $sites = lire('sites', SITES_DEFAUT);
+    if ($a === 'site_ajouter') { if (!in_array($u, $sites, true)) $sites[] = $u; } else { $sites = array_values(array_filter($sites, fn($x) => $x !== $u)); }
+    ecrire('sites', $sites); journal("$a $u");
+    fin(200, ['ok' => true, 'sites' => $sites]);
+
 case 'gardien_py':
     header('Content-Type: text/plain; charset=utf-8'); readfile(__DIR__ . '/gardien.py'); exit;
 
@@ -92,8 +132,10 @@ case 'rapport': // le gardien envoie son état et reçoit ses commandes en atten
     [$srv, $id] = gardien_obligatoire($j);
     $srv[$id]['rapport'] = is_array($j['rapport'] ?? null) ? $j['rapport'] : [];
     $srv[$id]['vu'] = time(); ecrire('serveurs', $srv);
+    if (is_array($j['sites'] ?? null)) { $se = lire('sites_etat'); foreach ($j['sites'] as $u => $v) if (is_array($v)) $se[(string)$u] = $v; ecrire('sites_etat', $se); }
+    $premier = array_key_first($srv);
     $file = lire('file'); $mes = $file[$id] ?? []; unset($file[$id]); ecrire('file', $file);
-    fin(200, ['commandes' => $mes, 'cle_lecture' => $tel['lecture'] ?? '', 'cle_commande' => $tel['commande'] ?? '']);
+    fin(200, ['commandes' => $mes, 'cle_lecture' => $tel['lecture'] ?? '', 'cle_commande' => $tel['commande'] ?? '', 'sites' => $id === $premier ? lire('sites', SITES_DEFAUT) : []]);
 
 case 'resultat':
     [$srv, $id] = gardien_obligatoire($j);

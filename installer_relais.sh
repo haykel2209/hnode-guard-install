@@ -7,7 +7,7 @@ export DEBIAN_FRONTEND=noninteractive
 SRC="${HG_SOURCE:-https://raw.githubusercontent.com/haykel2209/hnode-guard-install/main}"
 echo "== 1/5 Paquets…"
 apt-get update -qq
-apt-get install -y -qq apache2 php libapache2-mod-php openssl curl python3 >/dev/null
+apt-get install -y -qq apache2 php libapache2-mod-php openssl curl python3 qrencode >/dev/null
 a2enmod ssl >/dev/null
 echo "== 2/5 Fichiers du relais…"
 mkdir -p /var/www/hnode-relais /opt/hnode-relais /etc/hnode-relais
@@ -56,4 +56,7 @@ echo " Dans l'appli, tape :"
 echo "   Adresse : $IP"
 echo "   Code    : $CODE"
 echo " Le code ne marche qu'une fois."
+echo
+echo " Ou scanne ce QR dans l'appli (Accueil → Scanner le QR) :"
+qrencode -t ANSIUTF8 "hnodeguard://relier?a=$IP&c=$CODE"
 echo "=============================================="

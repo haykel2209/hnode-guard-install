@@ -128,6 +128,44 @@ def rapport(etat):
     return r
 
 
+# ---------- sites (vérifiés par le premier serveur, chaque minute) ----------
+def verifier_site(url, avant):
+    import urllib.request
+    from datetime import datetime, timezone
+    r = {"t": int(time.time())}
+    u = urlparse(url); hote = u.hostname or ""
+    try:
+        ips = sorted({a[4][0] for a in socket.getaddrinfo(hote, None)})
+        r["ip"] = ips
+        if avant.get("ip") and avant["ip"] != ips:
+            r["ip_change"] = {"avant": avant["ip"], "depuis": int(time.time())}
+        elif avant.get("ip_change") and time.time() - avant["ip_change"]["depuis"] < 86400:
+            r["ip_change"] = avant["ip_change"]
+    except Exception as e:
+        r["ok"] = False; r["erreur"] = "nom introuvable"; return r
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "HNODE-GUARD/1"})
+        with urllib.request.urlopen(req, timeout=15) as x:
+            r["code"] = x.status
+        r["ok"] = True
+    except urllib.error.HTTPError as e:
+        r["code"] = e.code; r["ok"] = e.code < 500
+    except Exception as e:
+        r["ok"] = False; r["erreur"] = str(e)[:120]
+    r["ms"] = int((time.time() - t0) * 1000)
+    if u.scheme == "https":
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection((hote, u.port or 443), timeout=10) as so:
+                with ctx.wrap_socket(so, server_hostname=hote) as ss:
+                    fin = ss.getpeercert()["notAfter"]
+            r["https_jours"] = int((datetime.strptime(fin, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc).timestamp() - time.time()) / 86400)
+        except Exception as e:
+            r["https_erreur"] = str(e)[:120]
+    return r
+
+
 # ---------- commandes ----------
 def verif_signature(conf, c):
     cmd = c.get("cmd", "")
@@ -209,7 +247,11 @@ def tourner():
     if not conf.get("id"):
         print("gardien pas inscrit"); return
     etat = lire(ETAT, {})
-    rep = appel(conf, "rapport", {"id": conf["id"], "jeton": conf["jeton"], "rapport": rapport(etat)})
+    rep = appel(conf, "rapport", {"id": conf["id"], "jeton": conf["jeton"], "rapport": rapport(etat), "sites": etat.pop("sites_res", {})})
+    if rep.get("sites"):
+        avant = etat.get("sites_avant", {})
+        res = {u: verifier_site(u, avant.get(u, {})) for u in rep["sites"][:40]}
+        etat["sites_avant"] = res; etat["sites_res"] = res
     # le téléphone a pu changer de clés : on suit le relais
     for k in ("cle_lecture", "cle_commande"):
         if rep.get(k):
