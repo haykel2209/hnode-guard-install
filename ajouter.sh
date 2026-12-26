@@ -18,7 +18,7 @@ C=$(echo "$J" | python3 -c 'import sys,json;print(json.load(sys.stdin)["code"])'
 echo
 echo "Dans l'appli HNODE GUARD : Agir → Scanner le QR d'un serveur"
 qrencode -t ANSIUTF8 "hnodeguard://serveur?a=$R&d=$D&c=$C&p=${PIN:0:16}"
-echo "Code de contrôle : $C   (serveur : $(hostname))"
+echo "Code court (si la caméra ne marche pas) : $C-${PIN:0:6}   (serveur : $(hostname))"
 echo "J'attends ton empreinte… (15 minutes)"
 for i in $(seq 1 300); do
   S=$(curl -sk --pinnedpubkey "sha256//$PINCURL" -o /tmp/hg_att -w '%{http_code}' "https://$R:8443/?a=attente&d=$D&c=$C") || S=000

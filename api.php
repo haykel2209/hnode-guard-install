@@ -100,6 +100,9 @@ case 'approuver': // le téléphone a scanné le QR et posé l'empreinte
     if (abs(time() - $ts) > FENETRE) fin(401, ['erreur' => 'trop vieux']);
     if (!verif($tel['commande'] ?? '', "approuver|$d|$c|$ts", (string)($j['sig'] ?? ''))) fin(401, ['erreur' => 'empreinte obligatoire']);
     $dm = lire('demandes');
+    if ($d === '') { // code court tapé à la main (caméra en panne) : on retrouve la demande par son code
+        foreach ($dm as $k => $v) if ($v['exp'] >= time() && !$v['invite'] && hash_equals($v['code'], $c)) { $d = (string)$k; break; }
+    }
     if (!isset($dm[$d]) || $dm[$d]['exp'] < time() || !hash_equals($dm[$d]['code'], $c)) fin(404, ['erreur' => 'demande inconnue ou expirée']);
     $t = bin2hex(random_bytes(16)); $inv = lire('invitations'); $inv[$t] = time() + 900; ecrire('invitations', $inv);
     $dm[$d]['invite'] = $t; ecrire('demandes', $dm);
