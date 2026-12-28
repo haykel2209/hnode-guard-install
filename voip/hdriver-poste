@@ -88,7 +88,22 @@ exten => _[1-9]XX.,1,Goto(hdriver-appel,${EXTEN},1)
 ; une tablette de bus : appelle seulement la sûreté / régulation / cascade de SA société (jamais un bus, jamais une autre société)
 exten => _[1-9]XX!,1,GotoIf(${DB_EXISTS(hdriver-ok/${FILTER(0-9,${CALLERID(num)})}-${EXTEN})}?oui)
  same => n,Hangup(21)
- same => n(oui),Goto(hdriver-appel,${EXTEN},1)
+ same => n(oui),Set(CASC=${DB(hdriver-casc/${EXTEN})})
+ same => n,GotoIf($["${CASC}" = ""]?seul)
+ ; cascade : la régulation sonne 20 s, puis les numéros suivants, 20 s chacun
+ same => n,Set(C=${PJSIP_DIAL_CONTACTS(${EXTEN})})
+ same => n,ExecIf($["${C}" != ""]?Dial(${C},20))
+ same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?fin)
+ same => n,Set(I=1)
+ same => n(suivant),Set(N=${CUT(CASC,\,,${I})})
+ same => n,GotoIf($["${N}" = ""]?fin)
+ same => n,Set(C=${PJSIP_DIAL_CONTACTS(${N})})
+ same => n,ExecIf($["${C}" != ""]?Dial(${C},20))
+ same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?fin)
+ same => n,Set(I=$[${I} + 1])
+ same => n,GotoIf($[${I} <= 5]?suivant)
+ same => n(fin),Hangup()
+ same => n(seul),Goto(hdriver-appel,${EXTEN},1)
 
 [hdriver-appel]
 ; s'il n'est pas connecté, on le réveille (push Google) et on attend 30 s qu'il se connecte
@@ -392,10 +407,17 @@ def synchro():
         anc = set(json.load(open('/etc/hdriver-voip/cibles.json')))
     except Exception:
         anc = None
+    casc = {str(k): [str(t) for t in v if FORMAT.match(str(t))][:5] for k, v in (r.get('cascade') or {}).items() if FORMAT.match(str(k))}
+    ok |= {'casc:%s=%s' % (k, ','.join(v)) for k, v in casc.items() if v}
     if anc != ok:
         subprocess.run(['asterisk', '-rx', 'database deltree hdriver-ok'], capture_output=True)
+        subprocess.run(['asterisk', '-rx', 'database deltree hdriver-casc'], capture_output=True)
         for k in sorted(ok):
-            subprocess.run(['asterisk', '-rx', 'database put hdriver-ok %s 1' % k], capture_output=True)
+            if k.startswith('casc:'):
+                reg, _, lst = k[5:].partition('=')
+                subprocess.run(['asterisk', '-rx', 'database put hdriver-casc %s %s' % (reg, lst)], capture_output=True)
+            else:
+                subprocess.run(['asterisk', '-rx', 'database put hdriver-ok %s 1' % k], capture_output=True)
         json.dump(sorted(ok), open('/etc/hdriver-voip/cibles.json', 'w'))
     if json.dumps(p, sort_keys=True) != avant:
         sauver(p); ecrire_http(); ecrire_conf(p)
