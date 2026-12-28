@@ -12,7 +12,7 @@ const D = '/opt/hnode-relais';           // données, hors du dossier web
 const FENETRE = 300;                      // une demande signée vaut 5 minutes
 const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b','journal_service','tel_journal'];
 const SITES_DEFAUT = ['https://h-driver.fr','https://app.h-driver.fr','https://nodeway.h-driver.fr','https://nodusway.fr','https://hwatch.fr','https://roulezpourmoi.fr','https://chauffeurvtcbordeaux.fr','https://cloud.haykelbrini.eu','https://licences.haykelbrini.eu','https://batinode.nodusway.fr'];
-const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien','tel_ajouter','tel_qr','tel_manuel','tel_supprimer'];
+const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien','tel_ajouter','tel_qr','tel_manuel','tel_supprimer','vpn_installer','tel_firebase','tel_synchro'];
 
 function lire(string $f, $defaut = []) { $p = D . "/$f.json"; return is_file($p) ? (json_decode((string)file_get_contents($p), true) ?? $defaut) : $defaut; }
 function ecrire(string $f, $v): void { $p = D . "/$f.json"; file_put_contents("$p.tmp", json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX); rename("$p.tmp", $p); }
@@ -44,6 +44,12 @@ function gardien_obligatoire(array $j): array {
     return [$srv, $id];
 }
 
+function maille(array $srv, string $id): ?array {
+    if (empty($srv[$id]['wg_n'])) return null;
+    $p = [];
+    foreach ($srv as $k => $s) if ($k !== $id && !empty($s['wg_pub']) && !empty($s['wg_n']) && filter_var($s['ip'] ?? '', FILTER_VALIDATE_IP)) $p[] = ['pub' => $s['wg_pub'], 'ip' => $s['ip'], 'addr' => '10.10.0.' . (int)$s['wg_n']];
+    return ['moi' => '10.10.0.' . (int)$srv[$id]['wg_n'], 'pairs' => $p];
+}
 function console_lire(string $u, string $k): array {
     $ctx = stream_context_create(['http' => ['timeout' => 15, 'ignore_errors' => true, 'header' => "User-Agent: HNODE-GUARD-relais\r\n"], 'ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
     $t = @file_get_contents($u . '?cle=' . rawurlencode($k), false, $ctx);
@@ -180,6 +186,12 @@ case 'rapport': // le gardien envoie son état et reçoit ses commandes en atten
     $srv[$id]['rapport'] = is_array($j['rapport'] ?? null) ? $j['rapport'] : [];
     $srv[$id]['vu'] = time();
     $ipg = (string)($_SERVER['REMOTE_ADDR'] ?? ''); if (filter_var($ipg, FILTER_VALIDATE_IP)) $srv[$id]['ip'] = $ipg;
+    // VPN (maillage WireGuard) : on garde la clé publique du serveur et on lui donne son adresse dans le tunnel (10.10.0.N)
+    $wp = (string)($j['wg_pub'] ?? '');
+    if (preg_match('#^[A-Za-z0-9+/]{42,43}=$#', $wp)) {
+        $srv[$id]['wg_pub'] = $wp;
+        if (empty($srv[$id]['wg_n'])) { $pris = array_map(fn($s) => (int)($s['wg_n'] ?? 0), $srv); $n = 2; while (in_array($n, $pris, true) && $n < 250) $n++; $srv[$id]['wg_n'] = $n; }
+    }
     ecrire('serveurs', $srv);
     $rp = $srv[$id]['rapport'];
     histo_ajouter('hist_' . preg_replace('/[^a-f0-9]/', '', $id), [time(), (float)($rp['cpu'] ?? 0), (float)($rp['memoire'] ?? 0), (float)($rp['disque'] ?? 0), (float)($rp['entrant_ko_s'] ?? 0), (float)($rp['sortant_ko_s'] ?? 0), (float)($rp['ssh_echecs_1h'] ?? 0)]);
@@ -188,7 +200,7 @@ case 'rapport': // le gardien envoie son état et reçoit ses commandes en atten
     $file = lire('file'); $mes = $file[$id] ?? []; unset($file[$id]); ecrire('file', $file);
     $freres = array_values(array_unique(array_filter(array_map(fn($s) => (string)($s['ip'] ?? ''), $srv))));
     $ipr = (string)($_SERVER['SERVER_ADDR'] ?? ''); if (filter_var($ipr, FILTER_VALIDATE_IP)) $freres[] = $ipr;
-    fin(200, ['commandes' => $mes, 'cle_lecture' => $tel['lecture'] ?? '', 'cle_commande' => $tel['commande'] ?? '', 'sites' => $id === $premier ? lire('sites', SITES_DEFAUT) : [], 'freres' => array_values(array_unique($freres))]);
+    fin(200, ['commandes' => $mes, 'cle_lecture' => $tel['lecture'] ?? '', 'cle_commande' => $tel['commande'] ?? '', 'sites' => $id === $premier ? lire('sites', SITES_DEFAUT) : [], 'freres' => array_values(array_unique($freres)), 'maille' => maille($srv, $id)]);
 
 case 'resultat':
     [$srv, $id] = gardien_obligatoire($j);

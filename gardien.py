@@ -19,7 +19,7 @@ SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
                "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien",
-               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer"}
+               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro"}
 SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
 
 
@@ -347,6 +347,11 @@ def executer(conf, etat, c):
                 tp = urllib.request.urlopen("https://raw.githubusercontent.com/haykel2209/hnode-guard-install/main/voip/hdriver-poste", timeout=30).read()
                 compile(tp, "hdriver-poste", "exec")
                 open(POSTE + ".neuf", "wb").write(tp); os.chmod(POSTE + ".neuf", 0o700); os.replace(POSTE + ".neuf", POSTE)
+                rv = urllib.request.urlopen("https://raw.githubusercontent.com/haykel2209/hnode-guard-install/main/voip/hdriver-reveil", timeout=30).read()
+                compile(rv, "hdriver-reveil", "exec")
+                RV = "/usr/local/sbin/hdriver-reveil"
+                open(RV + ".neuf", "wb").write(rv); os.chmod(RV + ".neuf", 0o750); sh(["chown", "root:asterisk", RV + ".neuf"]); os.replace(RV + ".neuf", RV)
+                sh(["install", "-d", "-o", "asterisk", "-g", "asterisk", "-m", "700", "/var/lib/asterisk/hdriver"])
                 sh([sys.executable, "-c", "import importlib.machinery as m,importlib.util as u;l=m.SourceFileLoader('hp','%s');s=u.spec_from_loader('hp',l);x=u.module_from_spec(s);l.exec_module(x);x.ecrire_conf(x.charger())" % POSTE], 60)
             except Exception:
                 pass
@@ -356,6 +361,30 @@ def executer(conf, etat, c):
     if cmd.startswith("tel_"):
         if not os.path.exists(POSTE):
             return False, "pas de téléphonie sur ce serveur"
+        if cmd == "tel_firebase":
+            # clé serveur Firebase collée par Haykel dans HNODE GUARD : rangée lisible par Asterisk seulement, jamais renvoyée
+            try:
+                j = json.loads(p)
+                assert j.get("type") == "service_account" and re.match(r"^[a-z0-9-]{4,40}$", j.get("project_id", ""))
+                assert "PRIVATE KEY" in j.get("private_key", "") and "@" in j.get("client_email", "")
+            except Exception:
+                return False, "ce n'est pas une clé de compte de service Firebase"
+            f = "/etc/asterisk/keys/firebase.json"
+            fd = os.open(f + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+            os.write(fd, json.dumps({k: j[k] for k in ("type", "project_id", "private_key", "client_email", "token_uri")}).encode()); os.close(fd)
+            sh(["chown", "root:asterisk", f + ".tmp"]); os.replace(f + ".tmp", f)
+            return True, "clé Firebase rangée sur ce serveur (projet %s)" % j["project_id"]
+        if cmd == "tel_synchro":
+            # adresse de la console + clé de synchro (créée dans console › Téléphonie) : les numéros des tablettes viennent de la console
+            url, _, cle = p.partition("|")
+            url, cle = url.strip(), cle.strip()
+            if not re.match(r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._/-]*)?$", url) or not re.match(r"^[0-9a-f]{48}$", cle):
+                return False, "adresse https de la console ou clé de synchro invalide"
+            f = "/etc/hdriver-voip/synchro.json"
+            fd = os.open(f + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.write(fd, json.dumps({"url": url, "cle": cle}).encode()); os.close(fd); os.replace(f + ".tmp", f)
+            ok, out = sh([POSTE, "synchro"], 60)
+            return ok, ("synchro avec la console en place. " + out.strip())[:400] if ok else "clé posée, mais la console ne répond pas : " + out[-200:]
         if cmd == "tel_journal":
             return sh("tail -n 60 /var/log/asterisk/messages.log 2>/dev/null | cut -c1-160 | tail -c 1800", 20)
         n, _, nom = p.partition("|")
@@ -380,10 +409,111 @@ def executer(conf, etat, c):
             return False, "réponse illisible"
         texte = ("Réglage à la main prêt pour " if cmd == "tel_manuel" else "QR prêt pour ") + n
         return True, {"texte": texte, "secret": json.dumps(j, ensure_ascii=False)}
+    if cmd == "vpn_installer":
+        return vpn_installer(conf)
+    if cmd == "vpn_etat":
+        e = vpn_etat()
+        return (True, json.dumps(e)) if e is not None else (False, "tunnel pas allumé sur ce serveur")
+    if cmd == "vpn_tester":
+        e = vpn_etat()
+        if e is None:
+            return False, "tunnel pas allumé sur ce serveur"
+        r = []
+        for a in e:
+            ok, _ = sh(["ping", "-c", "2", "-W", "2", a], 15)
+            r.append("%s : %s" % (a, "répond" if ok else "ne répond pas"))
+        return all("répond" in x and "ne" not in x for x in r), "\n".join(r) or "aucun voisin"
+    if cmd == "vpn_relancer":
+        if not os.path.exists(WG_CONF):
+            return False, "tunnel pas installé"
+        return sh(["systemctl", "restart", "wg-quick@hnode"], 60)
     if cmd == "fin_confinement":
         etat["confinement"] = False
         return sh("ufw delete deny 80/tcp; ufw delete deny 443/tcp; ufw allow 80/tcp && ufw allow 443/tcp")
     return False, "pas encore disponible sur ce serveur (prochaine version)"
+
+
+# ---------- VPN entre les serveurs (WireGuard, maillage) — étape 1 : le tunnel, sans rien fermer ----------
+WG_DIR = "/etc/wireguard"
+WG_CLE = os.path.join(WG_DIR, "hnode.key")
+WG_CONF = os.path.join(WG_DIR, "hnode.conf")
+WG_PORT = 51820
+B64 = re.compile(r"^[A-Za-z0-9+/]{42,43}=$")
+
+
+def wg_pub():
+    if not os.path.exists(WG_CLE) or not shutil.which("wg"):
+        return ""
+    ok, out = sh("wg pubkey < %s" % WG_CLE, 10)
+    return out.strip() if ok and B64.match(out.strip()) else ""
+
+
+def vpn_installer(conf):
+    if not shutil.which("wg"):
+        ok, out = sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools", 600)
+        if not ok:
+            return False, "installation de WireGuard ratée : " + out[-300:]
+    os.makedirs(WG_DIR, exist_ok=True); os.chmod(WG_DIR, 0o700)
+    if not os.path.exists(WG_CLE):
+        ok, cle = sh(["wg", "genkey"], 10)
+        if not ok:
+            return False, "clé non créée"
+        fd = os.open(WG_CLE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, (cle.strip() + "\n").encode()); os.close(fd)
+    if shutil.which("ufw"):
+        sh(["ufw", "allow", "%d/udp" % WG_PORT])
+    conf["vpn"] = True
+    return True, "WireGuard prêt. Le tunnel s'allume tout seul dès que les autres serveurs sont prêts (1 à 2 min). Rien n'est fermé."
+
+
+def vpn_appliquer(maille):
+    """Écrit la config du tunnel à partir de la liste donnée par le relais, et l'allume. Ne ferme aucune porte."""
+    moi = str(maille.get("moi", ""))
+    try:
+        ipaddress.ip_address(moi)
+    except ValueError:
+        return
+    cle = open(WG_CLE).read().strip()
+    lignes = ["# HNODE GUARD : écrit par le gardien, ne pas modifier à la main", "[Interface]",
+              "Address = %s/24" % moi, "ListenPort = %d" % WG_PORT, "PrivateKey = %s" % cle]
+    for pr in maille.get("pairs", [])[:50]:
+        pub, ip, addr = str(pr.get("pub", "")), str(pr.get("ip", "")), str(pr.get("addr", ""))
+        try:
+            ipaddress.ip_address(ip); ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if not B64.match(pub):
+            continue
+        lignes += ["", "[Peer]", "PublicKey = %s" % pub, "Endpoint = %s:%d" % (ip, WG_PORT),
+                   "AllowedIPs = %s/32" % addr, "PersistentKeepalive = 25"]
+    neuf = "\n".join(lignes) + "\n"
+    avant = open(WG_CONF).read() if os.path.exists(WG_CONF) else ""
+    if neuf == avant and os.path.exists("/sys/class/net/hnode"):
+        return
+    fd = os.open(WG_CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(fd, neuf.encode()); os.close(fd)
+    if os.path.exists("/sys/class/net/hnode"):
+        sh(["bash", "-c", "wg syncconf hnode <(wg-quick strip hnode)"], 30)
+    else:
+        sh(["systemctl", "enable", "--now", "wg-quick@hnode"], 60)
+
+
+def vpn_etat():
+    """Pour chaque voisin : secondes depuis le dernier échange (None = jamais)."""
+    if not os.path.exists("/sys/class/net/hnode"):
+        return None
+    ok, out = sh(["wg", "show", "hnode", "latest-handshakes"], 10)
+    ok2, ips = sh(["wg", "show", "hnode", "allowed-ips"], 10)
+    if not ok or not ok2:
+        return None
+    addr = {l.split()[0]: l.split()[1].split("/")[0] for l in ips.splitlines() if len(l.split()) > 1}
+    res, now = {}, time.time()
+    for l in out.splitlines():
+        x = l.split()
+        if len(x) == 2:
+            t = int(x[1])
+            res[addr.get(x[0], x[0][:8])] = None if t == 0 else int(now - t)
+    return res
 
 
 F2B_JAIL = "/etc/fail2ban/jail.d/hnode-progressif.conf"
@@ -426,7 +556,25 @@ def tourner():
     if not conf.get("id"):
         print("gardien pas inscrit"); return
     etat = lire(ETAT, {})
-    rep = appel(conf, "rapport", {"id": conf["id"], "jeton": conf["jeton"], "rapport": rapport(etat), "sites": etat.pop("sites_res", {})})
+    if os.path.exists("/etc/hdriver-voip/synchro.json") and os.path.exists(POSTE):
+        try:
+            sh([POSTE, "synchro"], 45)   # numéros des tablettes : la console est la référence (chaque minute)
+        except Exception:
+            pass
+    r = rapport(etat)
+    env = {"id": conf["id"], "jeton": conf["jeton"], "rapport": r, "sites": etat.pop("sites_res", {})}
+    if conf.get("vpn"):
+        env["wg_pub"] = wg_pub()
+        try:
+            r["vpn"] = vpn_etat()
+        except Exception:
+            pass
+    rep = appel(conf, "rapport", env)
+    if conf.get("vpn") and isinstance(rep.get("maille"), dict) and env.get("wg_pub"):
+        try:
+            vpn_appliquer(rep["maille"])
+        except Exception:
+            pass
     if rep.get("sites"):
         avant = etat.get("sites_avant", {})
         res = {u: verifier_site(u, avant.get(u, {})) for u in rep["sites"][:40]}
