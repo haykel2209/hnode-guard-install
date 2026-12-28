@@ -37,8 +37,19 @@ def propre(nom):
 
 def ecrire_conf(p):
     l = ['; H-DRIVER : écrit par hdriver-poste, ne pas modifier à la main', '']
+    if any(v.get('bus') for v in p.values()):
+        # tablettes H-DRIVER : voix chiffrée WebRTC (DTLS-SRTP) par WSS sur 8089, même certificat que le TLS
+        l += ['[transport-wss]', 'type=transport', 'protocol=wss', 'bind=0.0.0.0', '']
     for n, v in sorted(p.items()):
         nom = v['nom'].replace('"', '')
+        if v.get('bus'):
+            # bus : voix seulement, pas de vidéo ; ne peut appeler que la régulation / sûreté (plan d'appel)
+            l += [f'[{n}]', 'type=endpoint', 'context=hdriver-bus', 'transport=transport-wss', 'webrtc=yes', 'disallow=all',
+                  'allow=opus,ulaw', f'auth={n}-auth', f'aors={n}', f'callerid="{nom}" <{n}>', 'message_context=hdriver-msg', '',
+                  f'[{n}-auth]', 'type=auth', 'auth_type=userpass', f'username={n}', f'password={v["mdp"]}', '',
+                  f'[{n}]', 'type=aor', 'max_contacts=1', 'remove_existing=yes', 'maximum_expiration=600',
+                  'default_expiration=300', 'qualify_frequency=30', '']
+            continue
         l += [f'[{n}]', 'type=endpoint', 'context=hdriver', 'transport=transport-tls', 'disallow=all',
               'allow=opus,g722,alaw,ulaw,vp8,h264', 'media_encryption=sdes', 'media_encryption_optimistic=no',
               f'auth={n}-auth', f'aors={n}', f'callerid="{nom}" <{n}>', 'direct_media=no', 'rtp_symmetric=yes',
@@ -53,6 +64,11 @@ def ecrire_conf(p):
     subprocess.run(['chown', 'root:asterisk', t])
     os.replace(t, CONF)
     subprocess.run(['asterisk', '-rx', 'module reload res_pjsip.so'], capture_output=True)
+    # liste des numéros de bus : un bus ne peut jamais appeler un autre bus (règle Haykel)
+    subprocess.run(['asterisk', '-rx', 'database deltree hdriver-bus'], capture_output=True)
+    for n, v in p.items():
+        if v.get('bus'):
+            subprocess.run(['asterisk', '-rx', f'database put hdriver-bus {n} 1'], capture_output=True)
     ecrire_plan()
 
 PLAN = '/etc/asterisk/extensions.conf'
@@ -67,6 +83,12 @@ exten => _X.,1,Hangup()
 [hdriver]
 exten => _[1-9]XX,1,Goto(hdriver-appel,${EXTEN},1)
 exten => _[1-9]XX.,1,Goto(hdriver-appel,${EXTEN},1)
+
+[hdriver-bus]
+; une tablette de bus : appelle la régulation / la sûreté, jamais un autre bus
+exten => _[1-9]XX!,1,GotoIf(${DB_EXISTS(hdriver-bus/${EXTEN})}?non)
+ same => n,Goto(hdriver-appel,${EXTEN},1)
+ same => n(non),Hangup(21)
 
 [hdriver-appel]
 ; s'il n'est pas connecté, on le réveille (push Google) et on attend 30 s qu'il se connecte
@@ -300,6 +322,40 @@ def ajouter(arg, nom, js=False):
         print(f'Numéro {n} créé pour {p[n]["nom"]}.')
     qr(n, js)
 
+HTTP = '/etc/asterisk/http.conf'
+HTTP_TEXTE = """; H-DRIVER : écrit par hdriver-poste — WSS pour les tablettes (voix chiffrée), rien d'autre
+[general]
+enabled=yes
+bindaddr=127.0.0.1
+bindport=8088
+tlsenable=yes
+tlsbindaddr=0.0.0.0:8089
+tlscertfile=/etc/asterisk/keys/tel.crt
+tlsprivatekey=/etc/asterisk/keys/tel.key
+"""
+
+def ecrire_http():
+    if (open(HTTP).read() if os.path.exists(HTTP) else '') == HTTP_TEXTE:
+        return
+    with open(HTTP + '.tmp', 'w') as f:
+        f.write(HTTP_TEXTE)
+    os.chmod(HTTP + '.tmp', 0o640); subprocess.run(['chown', 'root:asterisk', HTTP + '.tmp']); os.replace(HTTP + '.tmp', HTTP)
+    subprocess.run(['asterisk', '-rx', 'module reload http'], capture_output=True)
+    subprocess.run(['ufw', 'allow', '8089/tcp'], capture_output=True)
+
+def bus(arg, nom, js=False):
+    """Numéro d'une tablette H-DRIVER (créé par la console de la société) : renvoie le réglage pour la tablette."""
+    p = charger(); n = arg
+    if not FORMAT.match(n):
+        sys.exit('Numéro refusé : de 3 à 9 chiffres, sans 0 devant.')
+    if n not in p:
+        p[n] = {'nom': propre(nom), 'mdp': mdp(), 'cree': int(time.time()), 'bus': True}
+        sauver(p); ecrire_http(); ecrire_conf(p)
+    elif not p[n].get('bus'):
+        sys.exit(f'Le {n} est déjà un numéro famille / amis.')
+    r = {'numero': n, 'nom': p[n]['nom'], 'mdp': p[n]['mdp'], 'domaine': dom()}
+    print(json.dumps(r, ensure_ascii=False) if js else f"Tablette {n} ({p[n]['nom']}) prête.")
+
 def supprimer(n):
     p = charger()
     if n not in p:
@@ -341,6 +397,7 @@ def etat_json():
 
 AIDE = '''hdriver-poste : les numéros de téléphone H-DRIVER
   hdriver-poste ajouter 216001 "Nom Prénom"   nouveau numéro (3 à 9 chiffres, au choix) + QR
+  hdriver-poste bus 5012 "Bus 12" --json  numéro d'une tablette H-DRIVER (voix seule, ne peut pas appeler un bus)
   hdriver-poste liste                   tous les numéros
   hdriver-poste manuel 216001           réglage à la main si le QR ne marche pas
   hdriver-poste qr 216001               nouveau QR (téléphone changé : l'ancien est coupé)
@@ -360,6 +417,8 @@ if __name__ == '__main__':
         etat_json()
     elif a[0] == 'ajouter' and len(a) >= 3:
         ajouter(a[1], ' '.join(a[2:]), js)
+    elif a[0] == 'bus' and len(a) >= 3:
+        bus(a[1], ' '.join(a[2:]), js)
     elif a[0] == 'manuel' and len(a) == 2:
         manuel(a[1], js)
     elif a[0] == 'qr' and len(a) == 2:
