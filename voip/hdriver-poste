@@ -356,6 +356,36 @@ def bus(arg, nom, js=False):
     r = {'numero': n, 'nom': p[n]['nom'], 'mdp': p[n]['mdp'], 'domaine': dom()}
     print(json.dumps(r, ensure_ascii=False) if js else f"Tablette {n} ({p[n]['nom']}) prête.")
 
+SYNCHRO = '/etc/hdriver-voip/synchro.json'   # {"url": "https://…/console", "cle": "…"} posé par HNODE GUARD (0600)
+
+def synchro():
+    """Numéros des tablettes H-DRIVER : la console est la référence. Le serveur va la chercher (rien d'ouvert ici)."""
+    import urllib.request, urllib.parse
+    try:
+        c = json.load(open(SYNCHRO))
+        u = c['url'].rstrip('/') + '/api/tel_sync.php?' + urllib.parse.urlencode({'cle': c['cle']})
+        r = json.loads(urllib.request.urlopen(u, timeout=20).read())
+    except Exception as e:
+        sys.exit('synchro impossible : ' + str(e)[:120])
+    if not r.get('ok'):
+        sys.exit('synchro refusée par la console (clé ?)')
+    p = charger(); avant = json.dumps(p, sort_keys=True)
+    voulus = {}
+    for x in r.get('postes', []):
+        n = str(x.get('numero', ''))
+        if re.match(r'^7\d{6}$', n) and re.match(r'^[0-9a-f]{24}$', str(x.get('mdp', ''))):
+            voulus[n] = x
+    for n in [k for k, v in p.items() if v.get('bus') and k not in voulus]:
+        p.pop(n); couper(n)                      # option coupée ou bus retiré : le numéro disparaît
+    for n, x in voulus.items():
+        v = p.get(n)
+        if v and not v.get('bus'):
+            continue                             # jamais toucher un numéro famille / amis
+        p[n] = {'nom': propre(str(x.get('nom', '')) or 'Bus'), 'mdp': x['mdp'], 'cree': (v or {}).get('cree', int(time.time())), 'bus': True, 'societe': int(x.get('societe', 0))}
+    if json.dumps(p, sort_keys=True) != avant:
+        sauver(p); ecrire_http(); ecrire_conf(p)
+        print('synchro : %d tablette(s)' % len(voulus))
+
 def supprimer(n):
     p = charger()
     if n not in p:
@@ -417,6 +447,8 @@ if __name__ == '__main__':
         etat_json()
     elif a[0] == 'ajouter' and len(a) >= 3:
         ajouter(a[1], ' '.join(a[2:]), js)
+    elif a[0] == 'synchro':
+        synchro()
     elif a[0] == 'bus' and len(a) >= 3:
         bus(a[1], ' '.join(a[2:]), js)
     elif a[0] == 'manuel' and len(a) == 2:
