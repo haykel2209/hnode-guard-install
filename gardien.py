@@ -19,7 +19,7 @@ SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
                "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien",
-               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro", "ssh_couper", "ssh_ouvrir"}
+               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro", "ssh_couper", "ssh_ouvrir", "maj_relais"}
 SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
 
 
@@ -183,6 +183,7 @@ def rapport(etat):
             r["tel"] = json.loads(out) if ok else {"erreur": out[-200:]}
         except ValueError:
             r["tel"] = {"erreur": "réponse illisible"}
+    r["relais"] = os.path.isdir("/var/www/hnode-relais")
     r["heure"] = int(time.time())
     return r
 
@@ -331,6 +332,26 @@ def executer(conf, etat, c):
         if not re.match(r"^pts/[0-9]{1,3}$", p):
             return False, "session invalide (ex. pts/0)"
         return sh(["pkill", "-KILL", "-t", p])
+    if cmd == "maj_relais":
+        # 28/12 19h15 : mettre à jour le RELAIS (sur le 212) sans SSH — mêmes fichiers que maj_relais.sh, vérifiés avant de remplacer
+        import urllib.request
+        R = "/var/www/hnode-relais"
+        if not os.path.isdir(R):
+            return False, "pas de relais sur ce serveur (le relais est sur le 212)"
+        src = "https://raw.githubusercontent.com/haykel2209/hnode-guard-install/main/"
+        for f in ("api.php", "gardien.py", "gardien_installer.sh"):
+            try:
+                b = urllib.request.urlopen(src + f, timeout=60).read()
+            except Exception as e:
+                return False, "téléchargement de %s refusé : %s" % (f, e)
+            tmp = os.path.join(R, f + ".neuf"); open(tmp, "wb").write(b)
+            if f.endswith(".php"):
+                ok, out = sh(["php", "-l", tmp], 30)
+                if not ok:
+                    os.remove(tmp); return False, "api.php refusé (erreur PHP) : " + out[-200:]
+            os.replace(tmp, os.path.join(R, f))
+        sh("chown root:www-data %s/* && chmod 640 %s/*" % (R, R))
+        return True, "Relais mis à jour (api.php, gardien, installateur). Les tunnels VPN s'allument dans 1 à 2 min."
     if cmd == "maj_gardien":
         # nouvelle version du gardien, prise sur le dépôt public d'installation (HTTPS vérifié)
         import urllib.request
@@ -578,6 +599,8 @@ def tourner():
         env["wg_pub"] = wg_pub()
         try:
             r["vpn"] = vpn_etat()
+            if r["vpn"] is None:
+                r["vpn_attente"] = True   # WireGuard installé, tunnel pas encore allumé (attend le relais / les autres serveurs)
         except Exception:
             pass
     rep = appel(conf, "rapport", env)
