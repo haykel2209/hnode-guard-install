@@ -333,7 +333,10 @@ def etat_json():
     tls = 'transport-tls' in lance(['asterisk', '-rx', 'pjsip show transports']).stdout
     ban = lance(['fail2ban-client', 'status', 'asterisk']).stdout
     m = re.search(r'Total banned:\s*(\d+)', ban)
-    print(json.dumps({'asterisk': actif, 'tls': tls, 'domaine': d, 'certificat_jours': jours, 'bannies': int(m.group(1)) if m else None,
+    jr = lance(['asterisk', '-rx', 'database show hdriver-push']).stdout or ''
+    nj = len(re.findall(r'^/hdriver-push/', jr, re.M))
+    print(json.dumps({'cle_reveil': os.path.exists('/etc/asterisk/keys/firebase.json'), 'jetons_reveil': nj,
+                      'asterisk': actif, 'tls': tls, 'domaine': d, 'certificat_jours': jours, 'bannies': int(m.group(1)) if m else None,
                       'qr': q, 'postes': [{'numero': n, 'nom': v['nom'], 'connecte': n in c} for n, v in sorted(p.items())]}, ensure_ascii=False))
 
 AIDE = '''hdriver-poste : les numéros de téléphone H-DRIVER
