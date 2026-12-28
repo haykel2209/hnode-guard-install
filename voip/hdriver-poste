@@ -95,7 +95,7 @@ exten => _[1-9]XX!,1,GotoIf(${DB_EXISTS(hdriver-ok/${FILTER(0-9,${CALLERID(num)}
  same => n,ExecIf($["${C}" != ""]?Dial(${C},20))
  same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?fin)
  same => n,Set(I=1)
- same => n(suivant),Set(N=${CUT(CASC,\,,${I})})
+ same => n(suivant),Set(N=${CUT(CASC,\\,,${I})})
  same => n,GotoIf($["${N}" = ""]?fin)
  same => n,Set(C=${PJSIP_DIAL_CONTACTS(${N})})
  same => n,ExecIf($["${C}" != ""]?Dial(${C},20))
