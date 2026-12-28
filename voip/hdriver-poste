@@ -85,10 +85,10 @@ exten => _[1-9]XX,1,Goto(hdriver-appel,${EXTEN},1)
 exten => _[1-9]XX.,1,Goto(hdriver-appel,${EXTEN},1)
 
 [hdriver-bus]
-; une tablette de bus : appelle la régulation / la sûreté, jamais un autre bus
-exten => _[1-9]XX!,1,GotoIf(${DB_EXISTS(hdriver-bus/${EXTEN})}?non)
- same => n,Goto(hdriver-appel,${EXTEN},1)
- same => n(non),Hangup(21)
+; une tablette de bus : appelle seulement la sûreté / régulation / cascade de SA société (jamais un bus, jamais une autre société)
+exten => _[1-9]XX!,1,GotoIf(${DB_EXISTS(hdriver-ok/${FILTER(0-9,${CALLERID(num)})}-${EXTEN})}?oui)
+ same => n,Hangup(21)
+ same => n(oui),Goto(hdriver-appel,${EXTEN},1)
 
 [hdriver-appel]
 ; s'il n'est pas connecté, on le réveille (push Google) et on attend 30 s qu'il se connecte
@@ -382,6 +382,21 @@ def synchro():
         if v and not v.get('bus'):
             continue                             # jamais toucher un numéro famille / amis
         p[n] = {'nom': propre(str(x.get('nom', '')) or 'Bus'), 'mdp': x['mdp'], 'cree': (v or {}).get('cree', int(time.time())), 'bus': True, 'societe': int(x.get('societe', 0))}
+    # qui un bus a le droit d'appeler : seulement la sûreté / régulation / cascade de SA société
+    ok = set()
+    for n, x in voulus.items():
+        for t in r.get('cibles', {}).get(str(x.get('societe', '')), []):
+            if FORMAT.match(str(t)) and str(t) not in voulus:
+                ok.add('%s-%s' % (n, t))
+    try:
+        anc = set(json.load(open('/etc/hdriver-voip/cibles.json')))
+    except Exception:
+        anc = None
+    if anc != ok:
+        subprocess.run(['asterisk', '-rx', 'database deltree hdriver-ok'], capture_output=True)
+        for k in sorted(ok):
+            subprocess.run(['asterisk', '-rx', 'database put hdriver-ok %s 1' % k], capture_output=True)
+        json.dump(sorted(ok), open('/etc/hdriver-voip/cibles.json', 'w'))
     if json.dumps(p, sort_keys=True) != avant:
         sauver(p); ecrire_http(); ecrire_conf(p)
         print('synchro : %d tablette(s)' % len(voulus))
