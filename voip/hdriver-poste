@@ -69,7 +69,7 @@ exten => _[1-9]XX,1,Goto(hdriver-appel,${EXTEN},1)
 exten => _[1-9]XX.,1,Goto(hdriver-appel,${EXTEN},1)
 
 [hdriver-appel]
-; s'il n'est pas connecté, on le réveille (push Google) et on attend 20 s qu'il se connecte
+; s'il n'est pas connecté, on le réveille (push Google) et on attend 30 s qu'il se connecte
 exten => _X.,1,GotoIf($[${LEN(${EXTEN})} > 9]?fin)
  same => n,Set(C=${PJSIP_DIAL_CONTACTS(${EXTEN})})
  same => n,GotoIf($["${C}" != ""]?appel)
@@ -80,7 +80,7 @@ exten => _X.,1,GotoIf($[${LEN(${EXTEN})} > 9]?fin)
  same => n,Set(C=${PJSIP_DIAL_CONTACTS(${EXTEN})})
  same => n,GotoIf($["${C}" != ""]?appel)
  same => n,Set(I=$[${I} + 1])
- same => n,GotoIf($[${I} < 20]?attente)
+ same => n,GotoIf($[${I} < 30]?attente)
  same => n,Hangup(20)
  same => n(appel),Dial(${C},30)
  same => n(fin),Hangup()
