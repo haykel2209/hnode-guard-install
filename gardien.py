@@ -19,7 +19,7 @@ SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
                "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien",
-               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro"}
+               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro", "ssh_couper", "ssh_ouvrir"}
 SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
 
 
@@ -409,6 +409,17 @@ def executer(conf, etat, c):
             return False, "réponse illisible"
         texte = ("Réglage à la main prêt pour " if cmd == "tel_manuel" else "QR prêt pour ") + n
         return True, {"texte": texte, "secret": json.dumps(j, ensure_ascii=False)}
+    # Haykel 28/12 19h08 : SSH coupé quand il ne s'en sert pas (le gardien, lui, continue sans SSH).
+    # « Rouvrir » = 1 heure seulement, puis le serveur le recoupe tout seul.
+    if cmd == "ssh_couper":
+        sh("systemctl stop hnode-ssh-fermer.timer hnode-ssh-fermer.service 2>/dev/null; true")
+        sh("systemctl disable --now ssh.socket 2>/dev/null; systemctl disable --now ssh.service 2>/dev/null; systemctl disable --now sshd.service 2>/dev/null; true")
+        ok, out = sh("systemctl is-active ssh.service sshd.service ssh.socket 2>/dev/null | grep -c '^active' || true")
+        return (out.strip() == "0"), ("SSH coupé : plus aucune connexion SSH possible. Le gardien continue de veiller." if out.strip() == "0" else "SSH encore actif, à vérifier")
+    if cmd == "ssh_ouvrir":
+        ok, out = sh("systemctl enable --now ssh.service 2>/dev/null || systemctl enable --now sshd.service")
+        sh("systemctl stop hnode-ssh-fermer.timer 2>/dev/null; systemd-run --on-active=3600 --unit=hnode-ssh-fermer /bin/sh -c 'systemctl disable --now ssh.socket ssh.service sshd.service 2>/dev/null; true'")
+        return ok, ("SSH ouvert pour 1 heure, puis recoupé tout seul." if ok else out[-300:])
     if cmd == "vpn_installer":
         return vpn_installer(conf)
     if cmd == "vpn_etat":
