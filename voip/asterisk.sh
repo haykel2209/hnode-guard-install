@@ -57,6 +57,10 @@ echo "$DOM" > /etc/hdriver-voip/domaine
 curl -fsSL "$RAW/hdriver-poste" -o /usr/local/sbin/hdriver-poste.new
 python3 -m py_compile /usr/local/sbin/hdriver-poste.new && mv /usr/local/sbin/hdriver-poste.new /usr/local/sbin/hdriver-poste
 chmod 700 /usr/local/sbin/hdriver-poste
+curl -fsSL "$RAW/hdriver-reveil" -o /usr/local/sbin/hdriver-reveil.new
+python3 -m py_compile /usr/local/sbin/hdriver-reveil.new && mv /usr/local/sbin/hdriver-reveil.new /usr/local/sbin/hdriver-reveil
+chown root:asterisk /usr/local/sbin/hdriver-reveil; chmod 750 /usr/local/sbin/hdriver-reveil
+install -d -o asterisk -g asterisk -m 700 /var/lib/asterisk/hdriver
 rm -rf /usr/local/sbin/__pycache__
 # reprise des 140 et 150 du premier essai
 if [ ! -f /etc/hdriver-voip/postes.json ] && [ -f /root/hdriver-voip.txt ]; then

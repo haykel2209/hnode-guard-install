@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""H-DRIVER — réveil d'une tablette ou d'un téléphone par Firebase (push Google).
+Appelé par Asterisk quand le numéro appelé n'est pas connecté :
+    hdriver-reveil <numéro> <numéro de l'appelant>
+Le jeton Firebase de chaque appareil est rangé dans la base d'Asterisk (hdriver-push/<numéro>)
+par l'appli elle-même (message SIP « jeton », authentifié par son compte).
+La clé serveur Firebase est dans /etc/asterisk/keys/firebase.json (root:asterisk 0640), posée par Haykel
+depuis HNODE GUARD ; elle ne passe jamais par le dépôt ni par le chat."""
+import base64, json, os, re, subprocess, sys, time, urllib.request
+
+CLE = "/etc/asterisk/keys/firebase.json"          # root:asterisk 0640
+TRAV = "/var/lib/asterisk/hdriver"                # asterisk 0700 (Asterisk tourne sous l'utilisateur asterisk)
+CACHE = TRAV + "/firebase-jeton.json"
+NUM = re.compile(r"^[1-9][0-9]{2,8}$")
+JETON = re.compile(r"^[A-Za-z0-9:_-]{20,4096}$")
+
+
+def b64(x):
+    return base64.urlsafe_b64encode(x).rstrip(b"=").decode()
+
+
+def acces(sa):
+    """Jeton d'accès Google (valable 1 h, gardé 50 min)."""
+    try:
+        c = json.load(open(CACHE))
+        if c.get("fin", 0) > time.time() + 60:
+            return c["jeton"]
+    except Exception:
+        pass
+    now = int(time.time())
+    tete = b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    corps = b64(json.dumps({"iss": sa["client_email"], "scope": "https://www.googleapis.com/auth/firebase.messaging",
+                            "aud": sa["token_uri"], "iat": now, "exp": now + 3600}).encode())
+    signe = (tete + "." + corps).encode()
+    # signature RS256 par openssl, la clé privée passe par un fichier temporaire 0600 effacé aussitôt
+    os.makedirs(TRAV, mode=0o700, exist_ok=True)
+    tmp = TRAV + "/cle.pem"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(fd, sa["private_key"].encode()); os.close(fd)
+    try:
+        sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", tmp], input=signe, capture_output=True, timeout=10).stdout
+    finally:
+        os.remove(tmp)
+    jwt = (tete + "." + corps + "." + b64(sig)).encode()
+    data = ("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" + jwt.decode()).encode()
+    r = json.loads(urllib.request.urlopen(urllib.request.Request(sa["token_uri"], data=data), timeout=10).read())
+    fd = os.open(CACHE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(fd, json.dumps({"jeton": r["access_token"], "fin": now + 3000}).encode()); os.close(fd)
+    return r["access_token"]
+
+
+def jeton_appareil(n):
+    out = subprocess.run(["asterisk", "-rx", "database get hdriver-push %s" % n], capture_output=True, text=True, timeout=10).stdout
+    m = re.search(r"Value:\s*(\S+)", out)
+    return m.group(1) if m and JETON.match(m.group(1)) else ""
+
+
+def main():
+    if len(sys.argv) < 2 or not NUM.match(sys.argv[1]):
+        sys.exit(2)
+    n = sys.argv[1]
+    de = sys.argv[2] if len(sys.argv) > 2 and NUM.match(sys.argv[2]) else ""
+    if not os.path.exists(CLE):
+        sys.exit(3)  # pas de clé Firebase sur ce serveur : rien à faire
+    t = jeton_appareil(n)
+    if not t:
+        sys.exit(4)  # cet appareil n'a jamais donné son jeton
+    sa = json.load(open(CLE))
+    msg = {"message": {"token": t, "android": {"priority": "high", "ttl": "20s"},
+                       "data": {"type": "appel", "numero": n, "de": de, "t": str(int(time.time()))}}}
+    url = "https://fcm.googleapis.com/v1/projects/%s/messages:send" % sa["project_id"]
+    req = urllib.request.Request(url, data=json.dumps(msg).encode(), headers={
+        "Authorization": "Bearer " + acces(sa), "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=10).read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:  # jeton périmé (appli réinstallée) : on l'oublie
+            subprocess.run(["asterisk", "-rx", "database del hdriver-push %s" % n], capture_output=True, timeout=10)
+        sys.exit(5)
+
+
+if __name__ == "__main__":
+    main()

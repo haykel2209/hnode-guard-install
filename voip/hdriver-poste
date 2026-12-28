@@ -42,7 +42,7 @@ def ecrire_conf(p):
         l += [f'[{n}]', 'type=endpoint', 'context=hdriver', 'transport=transport-tls', 'disallow=all',
               'allow=opus,g722,alaw,ulaw,vp8,h264', 'media_encryption=sdes', 'media_encryption_optimistic=no',
               f'auth={n}-auth', f'aors={n}', f'callerid="{nom}" <{n}>', 'direct_media=no', 'rtp_symmetric=yes',
-              'force_rport=yes', 'rewrite_contact=yes', 'send_pai=yes', '',
+              'force_rport=yes', 'rewrite_contact=yes', 'send_pai=yes', 'message_context=hdriver-msg', '',
               f'[{n}-auth]', 'type=auth', 'auth_type=userpass', f'username={n}', f'password={v["mdp"]}', '',
               f'[{n}]', 'type=aor', 'max_contacts=2', 'remove_existing=yes', 'maximum_expiration=600',
               'default_expiration=300', 'qualify_frequency=30', '']
@@ -53,6 +53,59 @@ def ecrire_conf(p):
     subprocess.run(['chown', 'root:asterisk', t])
     os.replace(t, CONF)
     subprocess.run(['asterisk', '-rx', 'module reload res_pjsip.so'], capture_output=True)
+    ecrire_plan()
+
+PLAN = '/etc/asterisk/extensions.conf'
+PLAN_TEXTE = """; H-DRIVER : écrit par hdriver-poste (ne pas modifier à la main)
+[general]
+static=yes
+writeprotect=yes
+
+[default]
+exten => _X.,1,Hangup()
+
+[hdriver]
+exten => _[1-9]XX,1,Goto(hdriver-appel,${EXTEN},1)
+exten => _[1-9]XX.,1,Goto(hdriver-appel,${EXTEN},1)
+
+[hdriver-appel]
+; s'il n'est pas connecté, on le réveille (push Google) et on attend 20 s qu'il se connecte
+exten => _X.,1,GotoIf($[${LEN(${EXTEN})} > 9]?fin)
+ same => n,Set(C=${PJSIP_DIAL_CONTACTS(${EXTEN})})
+ same => n,GotoIf($["${C}" != ""]?appel)
+ same => n,Ringing()
+ same => n,System(/usr/local/sbin/hdriver-reveil ${EXTEN} ${FILTER(0-9,${CALLERID(num)})})
+ same => n,Set(I=0)
+ same => n(attente),Wait(1)
+ same => n,Set(C=${PJSIP_DIAL_CONTACTS(${EXTEN})})
+ same => n,GotoIf($["${C}" != ""]?appel)
+ same => n,Set(I=$[${I} + 1])
+ same => n,GotoIf($[${I} < 20]?attente)
+ same => n,Hangup(20)
+ same => n(appel),Dial(${C},30)
+ same => n(fin),Hangup()
+
+[hdriver-msg]
+; l'appli envoie son jeton de réveil : message SIP à « jeton », authentifié par son compte
+exten => jeton,1,Set(N=${FILTER(0-9,${CUT(CUT(MESSAGE(from),@,1),:,2)})})
+ same => n,Set(T=${FILTER(A-Za-z0-9:_-,${MESSAGE(body)})})
+ same => n,GotoIf($[${LEN(${N})} < 3 | ${LEN(${T})} < 20]?fin)
+ same => n,Set(DB(hdriver-push/${N})=${T})
+ same => n(fin),Hangup()
+exten => _X.,1,Hangup()
+"""
+
+def ecrire_plan():
+    avant = open(PLAN).read() if os.path.exists(PLAN) else ''
+    if avant == PLAN_TEXTE:
+        return
+    t = PLAN + '.tmp'
+    with open(t, 'w') as f:
+        f.write(PLAN_TEXTE)
+    os.chmod(t, 0o640)
+    subprocess.run(['chown', 'root:asterisk', t])
+    os.replace(t, PLAN)
+    subprocess.run(['asterisk', '-rx', 'dialplan reload'], capture_output=True)
 
 def couper(n):
     # efface les anciens appareils enregistrés pour ce numéro
