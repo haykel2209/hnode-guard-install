@@ -207,12 +207,26 @@ def qr(n, js=False):
     if n not in p:
         sys.exit('Numéro inconnu : ' + n)
     jeton = secrets.token_urlsafe(32)
-    etat = {'servi': False}
+    etat = {'servi': False, 'n': 0, 't': 0.0}
     boite = {}
     class H(http.server.BaseHTTPRequestHandler):
+        # 28/12 : Linphone peut lire le réglage 2 fois (vérification puis application) et ajouter « ?… » à l'adresse :
+        # on accepte jusqu'à 3 lectures dans les 3 minutes après la première (toujours 10 min au plus, adresse secrète)
+        def ok(self):
+            chemin = self.path.split('?', 1)[0]
+            if not secrets.compare_digest(chemin, '/p/' + jeton):
+                return False
+            if etat['n'] >= 3 or (etat['t'] and time.time() - etat['t'] > 180):
+                return False
+            return True
+        def do_HEAD(self):
+            if self.ok():
+                self.send_response(200); self.send_header('Content-Type', 'application/xml'); self.end_headers()
+            else:
+                self.send_response(404); self.end_headers()
         def do_GET(self):
-            if not etat['servi'] and secrets.compare_digest(self.path, '/p/' + jeton):
-                etat['servi'] = True
+            if self.ok():
+                etat['servi'] = True; etat['n'] += 1; etat['t'] = etat['t'] or time.time()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/xml')
                 self.send_header('Content-Length', str(len(boite['x'])))
@@ -258,11 +272,14 @@ def qr(n, js=False):
         import signal
         signal.signal(signal.SIGTERM, lambda *x: sys.exit(0))
         try:
-            while not etat['servi'] and time.time() < fin:
+            # attend la première lecture, puis laisse encore 3 minutes pour une 2e lecture de Linphone
+            while time.time() < fin and etat['n'] < 3 and not (etat['t'] and time.time() - etat['t'] > 180):
                 try:
                     srv.handle_request()
                 except Exception:
                     pass
+                if etat['servi']:
+                    etat_qr(n, 'scanne', fin)
             etat_qr(n, 'scanne' if etat['servi'] else 'expire', fin)
         finally:
             srv.server_close(); ufw('fermer')
@@ -271,9 +288,9 @@ def qr(n, js=False):
         print(f'\n  Numéro {n} · {p[n]["nom"]}')
         print('  Sur son téléphone : Linphone → « Scanner un code QR »\n')
         subprocess.run(['qrencode', '-t', 'ansiutf8', '-m', '2', url])
-        print('  Ce QR ne marche qu\'une seule fois et expire dans 10 minutes.')
+        print('  Ce QR expire dans 10 minutes.')
         fin = time.time() + DUREE
-        while not etat['servi'] and time.time() < fin:
+        while time.time() < fin and etat['n'] < 3 and not (etat['t'] and time.time() - etat['t'] > 180):
             try:
                 srv.handle_request()
             except Exception:
