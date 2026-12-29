@@ -15,11 +15,11 @@ NUMERO = re.compile(r"^[1-9][0-9]{2,8}$")
 
 SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer_ip", "relancer_copie", "lancer_sauvegarde",
            "vider_cache_site", "maintenance_site", "renouveler_https", "scan_antivirus", "audit_anssi", "vpn_etat", "vpn_tester",
-           "vpn_relancer", "tester_restauration", "journal_apache", "journal_ssh", "relancer_apache", "debannir_f2b", "journal_service", "tel_journal"}
+           "vpn_relancer", "tester_restauration", "journal_apache", "journal_ssh", "relancer_apache", "debannir_f2b", "journal_service", "tel_journal", "ssh_tunnel_garder"}
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
                "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien",
-               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro", "ssh_couper", "ssh_ouvrir", "maj_relais", "fermer_bases", "ssh_tunnel_seul", "ssh_tunnel_garder", "ssh_tunnel_ouvrir"}
+               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro", "ssh_couper", "ssh_ouvrir", "maj_relais", "fermer_bases", "ssh_tunnel_seul", "ssh_tunnel_ouvrir"}
 SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
 
 
