@@ -10,9 +10,9 @@ header('Cache-Control: no-store');
 
 const D = '/opt/hnode-relais';           // données, hors du dossier web
 const FENETRE = 300;                      // une demande signée vaut 5 minutes
-const SIMPLES = ['etat_complet','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b','journal_service','tel_journal'];
+const SIMPLES = ['etat_complet','ssh_tunnel_garder','maj_securite','vider_tmp','vider_cache_site','maintenance_site','renouveler_https','scan_antivirus','audit_anssi','scan_ports','debloquer_ip','vpn_etat','vpn_tester','vpn_relancer','relancer_copie','lancer_sauvegarde','tester_restauration','journal_apache','journal_ssh','relancer_apache','debannir_f2b','journal_service','tel_journal'];
 const SITES_DEFAUT = ['https://h-driver.fr','https://app.h-driver.fr','https://nodeway.h-driver.fr','https://nodusway.fr','https://hwatch.fr','https://roulezpourmoi.fr','https://chauffeurvtcbordeaux.fr','https://cloud.haykelbrini.eu','https://licences.haykelbrini.eu','https://batinode.nodusway.fr'];
-const DANGEREUSES = ['redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien','tel_ajouter','tel_qr','tel_manuel','tel_supprimer','vpn_installer','tel_firebase','tel_synchro','ssh_couper','ssh_ouvrir','maj_relais'];
+const DANGEREUSES = ['fermer_bases','ssh_tunnel_seul','ssh_tunnel_ouvrir','redemarrer_service','redemarrer_serveur','eteindre_serveur','restaurer_site_hier','bloquer_ip','bloquer_pays','couper_sessions_admin','changer_cles','vpn_ajouter','vpn_retirer','vpn_changer_cles','basculer_jumeau','revenir_principal','confinement','fin_confinement','couper_session','maj_gardien','tel_ajouter','tel_qr','tel_manuel','tel_supprimer','vpn_installer','tel_firebase','tel_synchro','ssh_couper','ssh_ouvrir','maj_relais'];
 
 function lire(string $f, $defaut = []) { $p = D . "/$f.json"; return is_file($p) ? (json_decode((string)file_get_contents($p), true) ?? $defaut) : $defaut; }
 function ecrire(string $f, $v): void { $p = D . "/$f.json"; file_put_contents("$p.tmp", json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX); rename("$p.tmp", $p); }
@@ -196,6 +196,19 @@ case 'rapport': // le gardien envoie son état et reçoit ses commandes en atten
     $rp = $srv[$id]['rapport'];
     histo_ajouter('hist_' . preg_replace('/[^a-f0-9]/', '', $id), [time(), (float)($rp['cpu'] ?? 0), (float)($rp['memoire'] ?? 0), (float)($rp['disque'] ?? 0), (float)($rp['entrant_ko_s'] ?? 0), (float)($rp['sortant_ko_s'] ?? 0), (float)($rp['ssh_echecs_1h'] ?? 0)]);
     if (is_array($j['sites'] ?? null)) { $se = lire('sites_etat'); foreach ($j['sites'] as $u => $v) if (is_array($v)) { $se[(string)$u] = $v; histo_site((string)$u, $v); } ecrire('sites_etat', $se); }
+    // 28/12 23h40 — ROUGE → MAIL (au plus 1 par 30 min et par sujet)
+    try {
+        $rouges = [];
+        foreach ($srv as $sid => $s_) if ($sid !== $id && !empty($s_['vu']) && time() - (int)$s_['vu'] > 300) $rouges['muet_' . $sid] = ($s_['nom'] ?? $sid) . ' ne répond plus depuis ' . intdiv(time() - (int)$s_['vu'], 60) . ' min';
+        $sc = $rp['securite']['clamav'] ?? []; if ((int)($sc['dernier_scan']['infectes'] ?? 0) > 0) $rouges['virus_' . $id . '_' . (int)($sc['dernier_scan']['fin'] ?? 0)] = ($srv[$id]['nom'] ?? $id) . ' : ' . (int)$sc['dernier_scan']['infectes'] . ' fichier(s) infecté(s), mis en quarantaine';
+        foreach ((array)($rp['protection_auto'] ?? []) as $pa) if (time() - (int)($pa['t'] ?? 0) < 600) $rouges['auto_' . $id . '_' . (int)$pa['t']] = ($srv[$id]['nom'] ?? $id) . ' : ' . (string)($pa['quoi'] ?? '');
+        $al = lire('alerte'); $dest = (string)($al['mail'] ?? '');
+        if ($rouges && $dest !== '') {
+            $vus = array_filter(lire('alerte_vus'), fn($t) => time() - (int)$t < 86400); $nv = [];
+            foreach ($rouges as $k => $txt) if (time() - (int)($vus[$k] ?? 0) > 1800) { $nv[] = $txt; $vus[$k] = time(); }
+            if ($nv) { @mail($dest, 'HNODE GUARD : ROUGE', implode("\n", $nv) . "\n\n" . date('d/m/Y H:i'), 'From: hnode-guard@' . (gethostname() ?: 'relais')); ecrire('alerte_vus', $vus); journal('mail rouge : ' . count($nv)); }
+        }
+    } catch (Throwable $e) { }
     $premier = array_key_first($srv);
     $file = lire('file'); $mes = $file[$id] ?? []; unset($file[$id]); ecrire('file', $file);
     $freres = array_values(array_unique(array_filter(array_map(fn($s) => (string)($s['ip'] ?? ''), $srv))));
@@ -235,6 +248,14 @@ case 'commande': // le téléphone envoie une commande signée ; le relais la v�
     $file = lire('file'); $file[$sid][] = $j; ecrire('file', $file);
     journal("commande $c → $sid");
     fin(200, ['ok' => true, 'info' => 'envoyée, le gardien l\'exécute dans la minute']);
+
+case 'mail_regler': // 28/12 23h40 : adresse du mail d'alerte (rouge), réglée depuis l'appli signée
+    telephone_obligatoire($tel, $a, $corps);
+    $m = trim((string)($j['mail'] ?? '')); if (!filter_var($m, FILTER_VALIDATE_EMAIL)) fin(400, ['erreur' => 'adresse mail invalide']);
+    ecrire('alerte', ['mail' => $m]); journal('mail d\'alerte réglé');
+    $ok = @mail($m, 'HNODE GUARD : essai', "Ceci est le mail d'essai de HNODE GUARD. Les alertes rouges arriveront ici.", 'From: hnode-guard@' . (gethostname() ?: 'relais'));
+    if (!$ok) fin(500, ['erreur' => "le serveur n'a pas pu envoyer le mail (programme d'envoi de mail absent ?)"]);
+    fin(200, ['ok' => true]);
 
 case 'console_regler': // adresse + clé de la porte en lecture seule de la console H-DRIVER (réglées depuis l'appli)
     telephone_obligatoire($tel, $a, $corps);

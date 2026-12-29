@@ -3,7 +3,7 @@
 Chaque minute : envoie l'état du serveur au relais (HTTPS, certificat épinglé),
 récupère les commandes, vérifie leur signature (clé du téléphone), exécute
 seulement la liste fermée, renvoie le résultat. Aucune porte n'est ouverte ici."""
-import hashlib, http.client, ipaddress, json, os, re, shutil, socket, ssl, subprocess, sys, tempfile, time, base64
+import shlex, hashlib, http.client, ipaddress, json, os, re, shutil, socket, ssl, subprocess, sys, tempfile, time, base64
 from urllib.parse import urlparse
 
 DIR = "/opt/hnode-gardien"
@@ -19,7 +19,7 @@ SIMPLES = {"etat_complet", "maj_securite", "vider_tmp", "scan_ports", "debloquer
 DANGEREUSES = {"redemarrer_service", "redemarrer_serveur", "eteindre_serveur", "bloquer_ip", "confinement", "fin_confinement",
                "restaurer_site_hier", "bloquer_pays", "couper_sessions_admin", "changer_cles", "vpn_ajouter", "vpn_retirer",
                "vpn_changer_cles", "basculer_jumeau", "revenir_principal", "couper_session", "maj_gardien",
-               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro", "ssh_couper", "ssh_ouvrir", "maj_relais"}
+               "tel_ajouter", "tel_qr", "tel_manuel", "tel_supprimer", "vpn_installer", "tel_firebase", "tel_synchro", "ssh_couper", "ssh_ouvrir", "maj_relais", "fermer_bases", "ssh_tunnel_seul", "ssh_tunnel_garder", "ssh_tunnel_ouvrir"}
 SERVICES_SUIVIS = re.compile(r"^(apache2|nginx|mariadb|mysql|php[0-9.]*-fpm|ssh|sshd|ufw|crowdsec|wg-quick@.*|hdriver-.*|tecas.*|kamel.*|hnode-.*)\.(service|timer)$")
 
 
@@ -184,6 +184,34 @@ def rapport(etat):
         except ValueError:
             r["tel"] = {"erreur": "réponse illisible"}
     r["relais"] = os.path.isdir("/var/www/hnode-relais")
+    # 28/12 22h45 (Haykel : « t'as oublié HNODE GUARD ») : VRAIS voyants sécurité (rien de fictif) — chaque outil est lu tel quel
+    # sur le serveur : installé ? en marche ? dernier résultat ? Absent = « pas installé » (jamais un faux vert).
+    sec = {}
+    try:
+        def actif(u):
+            ok, out = sh("systemctl is-active %s 2>/dev/null" % u, 10); return out.strip() == "active"
+        ok, out = sh("command -v clamscan", 10); sec["clamav"] = {"installe": bool(out.strip())}
+        if sec["clamav"]["installe"]:
+            sec["clamav"]["base_a_jour"] = actif("clamav-freshclam")
+            ok, out = sh("ls -t /var/lib/clamav/*.c?d 2>/dev/null | head -1 | xargs -r stat -c %Y", 10)
+            if out.strip().isdigit(): sec["clamav"]["base_age_h"] = int((time.time() - int(out.strip())) / 3600)
+            sc = lire("/var/lib/hnode-guard/dernier_scan.json", None)
+            if sc: sec["clamav"]["dernier_scan"] = sc
+        ok, out = sh("command -v cscli", 10); sec["crowdsec"] = {"installe": bool(out.strip())}
+        if sec["crowdsec"]["installe"]:
+            sec["crowdsec"]["actif"] = actif("crowdsec")
+            sec["crowdsec"]["videur"] = actif("crowdsec-firewall-bouncer")
+            ok, out = sh("cscli decisions list -o raw 2>/dev/null | tail -n +2 | wc -l", 20)
+            if out.strip().isdigit(): sec["crowdsec"]["bannies"] = int(out.strip())
+        ok, out = sh("command -v rkhunter", 10); sec["rkhunter"] = {"installe": bool(out.strip())}
+        if sec["rkhunter"]["installe"]:
+            ok, out = sh("stat -c %Y /var/log/rkhunter.log 2>/dev/null", 10)
+            if out.strip().isdigit(): sec["rkhunter"]["dernier_h"] = int((time.time() - int(out.strip())) / 3600)
+            ok, out = sh("grep -c 'Warning:' /var/log/rkhunter.log 2>/dev/null", 10)
+            if out.strip().isdigit(): sec["rkhunter"]["avertissements"] = int(out.strip())
+    except Exception as e:
+        sec["erreur"] = str(e)[:120]
+    r["securite"] = sec
     r["heure"] = int(time.time())
     return r
 
@@ -441,6 +469,43 @@ def executer(conf, etat, c):
         ok, out = sh("systemctl enable --now ssh.service 2>/dev/null || systemctl enable --now sshd.service")
         sh("systemctl stop hnode-ssh-fermer.timer 2>/dev/null; systemd-run --on-active=3600 --unit=hnode-ssh-fermer /bin/sh -c 'systemctl disable --now ssh.socket ssh.service sshd.service 2>/dev/null; true'")
         return ok, ("SSH ouvert pour 1 heure, puis recoupé tout seul." if ok else out[-300:])
+    # 28/12 22h45 : le bouton « scan antivirus » existait SANS code derrière (coquille) → vrai scan ClamAV, en tâche de fond
+    # (sites, dossiers personnels, /tmp), résultat gardé et renvoyé dans chaque rapport (voyant Antivirus de l'appli).
+    if cmd == "scan_antivirus":
+        ok, out = sh("command -v clamscan")
+        if not out.strip(): return False, "ClamAV n'est pas installé sur ce serveur (copier la commande d'installation dans l'appli)."
+        os.makedirs("/var/lib/hnode-guard/quarantaine", exist_ok=True); os.chmod("/var/lib/hnode-guard/quarantaine", 0o700)
+        script = ("t0=$(date +%s); out=$(nice -n 19 ionice -c3 clamscan -r -i --no-summary --move=/var/lib/hnode-guard/quarantaine /var/www /home /tmp /root 2>/dev/null); "
+                  "n=$(printf '%s' \"$out\" | grep -c FOUND); "
+                  "python3 -c \"import json,sys,time; json.dump({'fin':int(time.time()),'duree_s':int(time.time())-$t0,'infectes':$n,'liste':sys.stdin.read().splitlines()[:20]}, open('/var/lib/hnode-guard/dernier_scan.json','w'))\" <<< \"$out\"")
+        sh("systemctl stop hnode-scan.service 2>/dev/null; systemd-run --unit=hnode-scan /bin/bash -c %s" % shlex.quote(script))
+        return True, "Scan antivirus lancé en tâche de fond (quelques minutes). Tout fichier infecté est mis en QUARANTAINE (retiré du site, gardé à part). Le résultat s'affichera dans le voyant Antivirus."
+    # 28/12 22h50 (Haykel : « fermer les portes 3306 et 5038 ») : base MySQL (3306) et téléphonie AMI (5038) fermées à Internet.
+    # Restent ouvertes pour : ce serveur lui-même, le tunnel VPN (adresses privées) et les serveurs frères (adresses du tunnel).
+    if cmd == "fermer_bases":
+        return fermer_bases(etat, True)
+    # 28/12 23h30 — VPN ÉTAPE 2 (liste 48 point 23) : SSH seulement par le tunnel, fermé à Internet.
+    # Garde-fou : refusé si le tunnel ne répond pas avec TOUS les voisins (< 3 min). Filet de sécurité : si Haykel n'appuie pas
+    # sur « Garder » dans les 10 minutes (il a vérifié qu'il entre toujours par le tunnel), tout se rouvre tout seul.
+    # Le port 8443 (relais) reste ouvert : le téléphone y passe par Internet (on le fermera quand le téléphone aura le tunnel).
+    if cmd == "ssh_tunnel_seul":
+        e = vpn_etat()
+        if not e: return False, "Refusé : le tunnel n'est pas installé ou ne répond pas. Faire d'abord « Tester le tunnel »."
+        morts = [k for k, v in e.items() if v is None or v > 180]
+        if morts: return False, "Refusé : le tunnel ne répond pas avec " + ", ".join(morts) + ". Rien n'a changé."
+        _ssh_tunnel(True)
+        etat["ssh_tunnel"] = "essai"; ecrire(ETAT, etat)
+        sh("systemctl stop hnode-ssh-retour.timer 2>/dev/null; systemd-run --on-active=600 --unit=hnode-ssh-retour /bin/sh -c "
+           + shlex.quote("iptables -D INPUT -p tcp --dport 22 -j HNODE-SSH 2>/dev/null; python3 -c \"import json;p='%s';e=json.load(open(p));e['ssh_tunnel']='';json.dump(e,open(p,'w'))\"" % ETAT))
+        return True, "SSH fermé à Internet, ouvert seulement par le tunnel. Vérifiez que vous entrez encore par le tunnel, puis appuyez sur « Garder » dans les 10 minutes, sinon tout se rouvre tout seul."
+    if cmd == "ssh_tunnel_garder":
+        if etat.get("ssh_tunnel") != "essai": return False, "Rien à garder : l'étape 2 n'est pas en essai."
+        sh("systemctl stop hnode-ssh-retour.timer hnode-ssh-retour.service 2>/dev/null; true")
+        etat["ssh_tunnel"] = "oui"; ecrire(ETAT, etat)
+        return True, "Gardé : SSH n'est plus ouvert qu'au tunnel, et ça tient après un redémarrage."
+    if cmd == "ssh_tunnel_ouvrir":
+        _ssh_tunnel(False); etat["ssh_tunnel"] = ""; ecrire(ETAT, etat)
+        return True, "SSH de nouveau ouvert à Internet (comme avant l'étape 2)."
     if cmd == "vpn_installer":
         return vpn_installer(conf)
     if cmd == "vpn_etat":
@@ -583,6 +648,38 @@ def f2b_progressif(conf, freres):
         sh(["fail2ban-client", "reload"], 60)
 
 
+def _freres_ip():
+    ips = set()
+    try:
+        for l in open(WG_CONF):
+            if l.strip().lower().startswith("endpoint"):
+                ips.add(l.split("=", 1)[1].strip().rsplit(":", 1)[0].strip("[]"))
+    except Exception:
+        pass
+    return sorted(ips)
+
+def _ssh_tunnel(fermer):
+    if not fermer:
+        sh("iptables -D INPUT -p tcp --dport 22 -j HNODE-SSH 2>/dev/null; true"); return
+    permis = ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] + _freres_ip()
+    sh("iptables -N HNODE-SSH 2>/dev/null; iptables -F HNODE-SSH")
+    for ip in permis:
+        sh("iptables -A HNODE-SSH -s %s -j RETURN" % shlex.quote(ip))
+    sh("iptables -A HNODE-SSH -j DROP")
+    sh("iptables -C INPUT -p tcp --dport 22 -j HNODE-SSH 2>/dev/null || iptables -I INPUT -p tcp --dport 22 -j HNODE-SSH")
+
+def fermer_bases(etat, dire):
+    """Ferme 3306 et 5038 à Internet (règles reposées à chaque tour : elles survivent au redémarrage)."""
+    permis = ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] + _freres_ip()
+    sh("iptables -N HNODE-BASES 2>/dev/null; iptables -F HNODE-BASES")
+    for ip in permis:
+        sh("iptables -A HNODE-BASES -s %s -j RETURN" % shlex.quote(ip))
+    sh("iptables -A HNODE-BASES -j DROP")
+    for port in (3306, 5038):
+        sh("iptables -C INPUT -p tcp --dport %d -j HNODE-BASES 2>/dev/null || iptables -I INPUT -p tcp --dport %d -j HNODE-BASES" % (port, port))
+    etat["bases_fermees"] = True; ecrire(ETAT, etat)
+    return True, ("Portes 3306 (base) et 5038 (téléphonie) fermées à Internet. Restent permis : ce serveur, le tunnel et " + (", ".join(_freres_ip()) or "aucun frère connu") + ".") if dire else (True, "")
+
 def tourner():
     conf = lire(CONF, {})
     if not conf.get("id"):
@@ -593,7 +690,40 @@ def tourner():
             sh([POSTE, "synchro"], 45)   # numéros des tablettes : la console est la référence (chaque minute)
         except Exception:
             pass
+    # 28/12 22h55 (Haykel : « HNODE GUARD doit vraiment PROTÉGER, pas juste alerter ») : PROTECTION AUTOMATIQUE à chaque tour.
+    # Un gardien de sécurité installé mais arrêté (fail2ban, CrowdSec, son videur, le tunnel) est RELANCÉ tout seul, et c'est noté.
+    # Chaque nuit à 3 h : scan antivirus automatique (fichiers infectés mis en quarantaine).
+    auto = []
+    for u in ("fail2ban", "crowdsec", "crowdsec-firewall-bouncer", "clamav-freshclam"):
+        ok, out = sh("systemctl is-enabled %s 2>/dev/null" % u, 10)
+        if out.strip() == "enabled":
+            ok, out = sh("systemctl is-active %s 2>/dev/null" % u, 10)
+            if out.strip() != "active":
+                sh("systemctl restart %s" % u, 30); auto.append("%s était arrêté : relancé" % u)
+    if conf.get("vpn") and os.path.exists(WG_CONF):
+        ok, out = sh("systemctl is-active wg-quick@hnode 2>/dev/null", 10)
+        if out.strip() != "active":
+            sh("systemctl restart wg-quick@hnode", 30); auto.append("tunnel VPN arrêté : relancé")
+    h = time.localtime()
+    if h.tm_hour == 3 and etat.get("scan_nuit") != time.strftime("%Y-%m-%d"):
+        ok, out = sh("command -v clamscan", 10)
+        if out.strip():
+            etat["scan_nuit"] = time.strftime("%Y-%m-%d"); ecrire(ETAT, etat)
+            try: executer(conf, etat, {"cmd": "scan_antivirus"}); auto.append("scan antivirus de nuit lancé")
+            except Exception: pass
+    if auto:
+        hist = (etat.get("auto") or [])[-30:] + [{"t": int(time.time()), "quoi": a_} for a_ in auto]
+        etat["auto"] = hist; ecrire(ETAT, etat)
+    if etat.get("ssh_tunnel") == "oui":
+        try: _ssh_tunnel(True)   # reposé à chaque tour (après un redémarrage)
+        except Exception: pass
+    if etat.get("bases_fermees"):
+        try: fermer_bases(etat, False)   # reposées à chaque tour (un redémarrage efface les règles iptables)
+        except Exception: pass
     r = rapport(etat)
+    r["bases_fermees"] = bool(etat.get("bases_fermees"))
+    r["ssh_tunnel"] = etat.get("ssh_tunnel") or ""
+    r["protection_auto"] = (etat.get("auto") or [])[-10:]
     env = {"id": conf["id"], "jeton": conf["jeton"], "rapport": r, "sites": etat.pop("sites_res", {})}
     if conf.get("vpn"):
         env["wg_pub"] = wg_pub()
